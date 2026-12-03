@@ -43,6 +43,7 @@ struct draft_server {
 
     int32_t n_vocab   = 0;
     int32_t n_batch   = 0;
+    int32_t n_ubatch  = 0;
     int32_t n_ctx_seq = 0;
     int32_t n_seq_max = 0;
 
@@ -56,6 +57,7 @@ struct draft_server {
     llama_token mask_token_id = 0;
     bool sample_from_anchor = true;
     bool has_conf = false;
+    bool has_markov_context = false;
 
     std::vector<int32_t> target_layers;
 
@@ -84,6 +86,7 @@ struct draft_server {
         vocab     = llama_model_get_vocab(model);
         n_vocab   = (int32_t) llama_vocab_n_tokens(vocab);
         n_batch   = (int32_t) llama_n_batch(ctx);
+        n_ubatch  = (int32_t) llama_n_ubatch(ctx);
         n_ctx_seq = (int32_t) llama_n_ctx_seq(ctx);
         n_seq_max = (int32_t) llama_n_seq_max(ctx);
 
@@ -111,8 +114,17 @@ struct draft_server {
                 has_conf = std::strcmp(buf, "true") == 0;
             }
 
-            llama_set_embeddings_nextn(ctx, true, true);
+            if (llama_model_meta_val_str(model, "dflash.has_markov_context", buf, sizeof(buf)) >= 0) {
+                has_markov_context = std::strcmp(buf, "true") == 0;
+            }
+
+            // the markov context keeps f_rnn on every injected row, so do not mask the nextn output
+            llama_set_embeddings_nextn(ctx, true, !has_markov_context);
             llama_set_causal_attn(ctx, false); // block diffusion attends within the block
+            if (has_markov_context) {
+                // the block decode carries one state row per token in the batch embedding channel
+                batch.embd = (float *) malloc((size_t) n_batch * n_embd_draft * sizeof(float));
+            }
 
             if (llama_model_has_weight(model, "tok_embd") && llama_model_has_weight(model, "output")) {
                 weights_ready = true;
@@ -149,7 +161,6 @@ struct draft_server {
 
     bool decode_tokens(llama_seq_id seq_id, const llama_token * tokens, size_t n, llama_pos pos0, bool logits) {
         common_batch_clear(batch);
-
         for (size_t i = 0; i < n; ++i) {
             common_batch_add(batch, tokens[i], pos0 + (llama_pos) i, { seq_id }, logits && (i + 1 == n));
         }
@@ -210,7 +221,7 @@ struct draft_server {
         if (body.empty()) {
             return make_error("empty chunk");
         }
-        if (ne0 != n_embd_draft || ne1 != n_vocab) {
+        if (ne0 != n_embd_draft || ne1 < n_vocab) {
             return make_error("weight shape does not match the draft model");
         }
 
@@ -325,8 +336,8 @@ struct draft_server {
 
     bool inject_features(llama_seq_id seq_id, const std::vector<llama_pos> & pos, const std::vector<float> & feat) {
         const size_t n_rows = pos.size();
-        for (size_t beg = 0; beg < n_rows; beg += (size_t) n_batch) {
-            const int32_t n = (int32_t) std::min((size_t) n_batch, n_rows - beg);
+        for (size_t beg = 0; beg < n_rows; beg += (size_t) n_ubatch) {
+            const int32_t n = (int32_t) std::min((size_t) n_ubatch, n_rows - beg);
 
             llama_batch b = llama_batch_init(n, feat_dim, 1);
             b.n_tokens = n;
@@ -377,9 +388,6 @@ struct draft_server {
         }
         if (!weights_ready) {
             return make_error("target weights are not available yet");
-        }
-        if (!sample_from_anchor) {
-            return make_error("this build only supports anchor-first dspark drafts");
         }
 
         auto & st = states[seq_id];
@@ -508,15 +516,14 @@ struct draft_server {
             block_pos  = 0;
         }
 
-        const int32_t n_draft = std::min(n_max, block_size);
+        const int32_t n_draft = std::min(n_max, sample_from_anchor ? block_size : block_size - 1);
         if (n_draft <= 0) {
             return make_error("invalid draft length");
         }
 
-        // Decode the whole block even when the caller needs fewer columns. The extra drafts are the
-        // candidates for the next anchor; the client compares them against its sampled token to decide
-        // whether an ahead run is worth it. They cost one wider forward, not another decode.
-        const int32_t n_pred  = std::max(n_draft, block_size);
+        // Decode the whole block only when the caller asks for the ahead diagnostic: every extra draft
+        // costs one logits read per row (~9 ms on this machine), so the default stays at n_draft.
+        const int32_t n_pred  = req.value("want_all", false) ? std::max(n_draft, sample_from_anchor ? block_size : block_size - 1) : n_draft;
         // block layout: [anchor, mask...]; anchor-first DSpark yields block_size drafts
         const int32_t n_block = n_pred + (sample_from_anchor ? 0 : 1);
         if (block_pos + n_block >= n_ctx_seq) {
@@ -524,6 +531,18 @@ struct draft_server {
         }
 
         common_batch_clear(batch);
+        // the markov context reads f_rnn at the anchor row, the other rows carry a zero inverse
+        // temperature (greedy chain), exactly like the reference Draw loop
+        if (has_markov_context) {
+            llama_synchronize(ctx);
+            const float * f_rnn = llama_get_embeddings_nextn(ctx);
+            if (f_rnn == nullptr) {
+                return make_error("missing f_rnn from the feature injection");
+            }
+            const size_t last = feat_pos.empty() ? 0 : feat_pos.size() - 1;
+            std::fill(batch.embd, batch.embd + (size_t) n_block*n_embd_draft, 0.0f);
+            std::memcpy(batch.embd, f_rnn + last*(size_t) n_embd_draft, (size_t) n_embd_draft*sizeof(float));
+        }
 
         for (int32_t i = 0; i < n_block; ++i) {
             common_batch_add(batch, i == 0 ? id_last : mask_token_id, block_pos + i, { seq_id }, true);
@@ -725,18 +744,24 @@ int main(int argc, char ** argv) {
 
     // dflash drafts get their target weights only after the target connects, so
     // the fitting pass cannot measure them
+    bool is_dflash = false;
     {
         gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
         gguf_context * gctx = gguf_init_from_file(params.model.path.c_str(), gp);
         if (gctx) {
             const int kid = gguf_find_key(gctx, "general.architecture");
-            if (kid >= 0 && strcmp(gguf_get_val_str(gctx, kid), "dflash") == 0 && params.fit_params) {
-                LOG_INF("%s: disabling -fit for a dflash draft\n", __func__);
-                params.fit_params = false;
+            if (kid >= 0 && strcmp(gguf_get_val_str(gctx, kid), "dflash") == 0) {
+                is_dflash = true;
+                if (params.fit_params) {
+                    LOG_INF("%s: disabling -fit for a dflash draft\n", __func__);
+                    params.fit_params = false;
+                }
+                params.warmup = false;
             }
             gguf_free(gctx);
         }
     }
+
 
     if (params.n_parallel < 0) {
         LOG_INF("%s: n_parallel is set to auto, using n_parallel = 4 and kv_unified = true\n", __func__);
@@ -757,7 +782,9 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
-    const auto rm_type = common_context_can_seq_rm(ctx);
+    // a dflash draft has no token embeddings until the target uploads them, so the probe decode
+    // cannot run here; the memory always supports partial removal
+    const auto rm_type = is_dflash ? COMMON_CONTEXT_SEQ_RM_TYPE_PART : common_context_can_seq_rm(ctx);
     if (rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_NO || rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
         LOG_ERR("%s: the draft context does not support partial sequence removal\n", __func__);
         return 1;

@@ -349,6 +349,17 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     const ggml_tensor * V     = dst->src[2];
     const ggml_tensor * mask  = dst->src[3];
 
+    // the indexed bias is implemented by the vec kernel only
+    if (ggml_flash_attn_ext_has_indexed_bias(dst)) {
+        const ggml_type kv_type = K->type == GGML_TYPE_F32 ? GGML_TYPE_F16 : K->type;
+        const bool kv_supported = K->type == V->type &&
+            (kv_type == GGML_TYPE_F16 || kv_type == GGML_TYPE_Q4_0 || kv_type == GGML_TYPE_Q8_0 || kv_type == GGML_TYPE_BF16);
+        if ((Q->ne[0] == 64 || Q->ne[0] == 128 || Q->ne[0] == 256) && kv_supported) {
+            return BEST_FATTN_KERNEL_VEC;
+        }
+        return BEST_FATTN_KERNEL_NONE;
+    }
+
     const int gqa_ratio = Q->ne[2] / K->ne[2];
     GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
 

@@ -86,16 +86,13 @@ llama_context::llama_context(
     cparams.cb_eval           = params.cb_eval;
     cparams.cb_eval_user_data = params.cb_eval_user_data;
 
-    cparams.ctx_other = nullptr;
+    // a companion context: Gemma4Assistant shares KV with the target, a local dflash draft
+    // borrows its token embeddings and lm head
+    cparams.ctx_other = params.ctx_other;
 
-    // TODO: more generic
-    if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
-        if (params.ctx_other == nullptr) {
-            // TODO: change from runtime_error to llama_exception to avoid printing error message
-            throw std::runtime_error("Gemma4Assistant requires ctx_other to be set (this is normal during memory fitting)");
-        }
-
-        cparams.ctx_other = params.ctx_other;
+    if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT && cparams.ctx_other == nullptr) {
+        // TODO: change from runtime_error to llama_exception to avoid printing error message
+        throw std::runtime_error("Gemma4Assistant requires ctx_other to be set (this is normal during memory fitting)");
     }
 
     // Initialize backend samplers here so they are part of the sampling graph
@@ -2585,6 +2582,8 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         model.arch == LLM_ARCH_DEEPSEEK4 ||
         model.arch == LLM_ARCH_DEEPSEEK41 ||
         model.arch == LLM_ARCH_DFLASH ||
+        model.arch == LLM_ARCH_INKLING2 ||
+        model.arch == LLM_ARCH_INKLING2_LOOP ||
         model.arch == LLM_ARCH_GLM5NEXT) {
         return std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
     }

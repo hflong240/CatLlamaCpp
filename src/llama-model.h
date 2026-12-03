@@ -316,6 +316,7 @@ struct llama_layer {
     struct ggml_tensor * ffn_gate_exps_s   = nullptr;
     struct ggml_tensor * ffn_down_exps_s   = nullptr;
     struct ggml_tensor * ffn_up_exps_s     = nullptr;
+    struct ggml_tensor * ffn_gate_up_exps_s = nullptr;
 
     // ff MoE latent proj
     struct ggml_tensor * ffn_latent_down = nullptr;
@@ -548,6 +549,31 @@ struct llama_layer {
     // gemma4 layer output scale, reused for talkie embedding skip scale
     struct ggml_tensor * out_scale = nullptr;
 
+    // dflash / dspark draft context K/V
+    struct ggml_tensor * dflash_ctx_mix          = nullptr;
+    struct ggml_tensor * dflash_ctx_norm         = nullptr;
+    struct ggml_tensor * dflash_wk_ctx           = nullptr;
+    struct ggml_tensor * dflash_wv_ctx           = nullptr;
+    struct ggml_tensor * dflash_attn_k_ctx_norm  = nullptr;
+
+    // inkling2
+    struct ggml_tensor * attn_rel          = nullptr;
+    struct ggml_tensor * attn_rel_bias     = nullptr;
+    struct ggml_tensor * attn_rel_clip     = nullptr;
+    struct ggml_tensor * attn_q_clip       = nullptr;
+    struct ggml_tensor * attn_sink_proj    = nullptr;
+    struct ggml_tensor * attn_q_inp_norm   = nullptr;
+    struct ggml_tensor * attn_k_inp_norm   = nullptr;
+    struct ggml_tensor * attn_v_inp_norm   = nullptr;
+    struct ggml_tensor * attn_k_conv       = nullptr;
+    struct ggml_tensor * attn_v_conv       = nullptr;
+    struct ggml_tensor * attn_k_conv_proj  = nullptr;
+    struct ggml_tensor * attn_v_conv_proj  = nullptr;
+    struct ggml_tensor * attn_post_conv    = nullptr;
+    struct ggml_tensor * attn_res_query    = nullptr;
+    struct ggml_tensor * ffn_post_conv     = nullptr;
+    struct ggml_tensor * ffn_res_query     = nullptr;
+
     struct llama_layer_posnet posnet;
 
     struct llama_layer_convnext convnext;
@@ -593,6 +619,7 @@ struct llama_model {
     struct ggml_tensor * output          = nullptr;
     struct ggml_tensor * output_b        = nullptr;
     struct ggml_tensor * output_norm_enc = nullptr;
+    struct ggml_tensor * output_res_query = nullptr; // inkling2: query of the final attention-residual mix
 
 
     // NVFP4 per-tensor scale2, input_scale for LM head
@@ -614,7 +641,13 @@ struct llama_model {
     struct ggml_tensor * dspark_markov_w1    = nullptr;
     struct ggml_tensor * dspark_markov_w2    = nullptr;
     struct ggml_tensor * dspark_markov_w2_s  = nullptr;
+    struct ggml_tensor * dspark_markov_w2_b  = nullptr;
     struct ggml_tensor * dspark_conf_proj    = nullptr;
+    struct ggml_tensor * dspark_joint_proj   = nullptr;
+    struct ggml_tensor * dspark_joint_proj_b = nullptr;
+    struct ggml_tensor * dspark_markov_ctx_mix  = nullptr;
+    struct ggml_tensor * dspark_markov_ctx_norm = nullptr;
+    struct ggml_tensor * dspark_mask_embd    = nullptr;
     struct ggml_tensor * dspark_conf_proj_b  = nullptr;
     std::vector<int32_t> target_layer_ids;
 
@@ -773,6 +806,8 @@ struct llama_model_base : public llama_model {
     // model must define these
     void load_arch_hparams(llama_model_loader & ml) override = 0;
     void load_arch_tensors(llama_model_loader & ml) override = 0;
+    // optional: runs after all tensors are created (e.g. share the weights of looped layers)
+    virtual void post_arch_tensors(llama_model_loader & ml) { GGML_UNUSED(ml); }
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override = 0;
 };
 

@@ -9,6 +9,7 @@
 #include "sampling.h"
 #include "speculative.h"
 #include "preset.h"
+#include "gguf.h"
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -634,6 +635,20 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         auto & types = params.speculative.types;
         if (std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_REMOTE) == types.end()) {
             types.push_back(COMMON_SPECULATIVE_TYPE_DRAFT_REMOTE);
+        }
+    }
+
+    // a local dflash draft model is a DSpark sidecar: select the implementation automatically
+    if (params.speculative.types.size() == 1 && params.speculative.types[0] == COMMON_SPECULATIVE_TYPE_NONE &&
+            !params.speculative.draft.mparams.path.empty()) {
+        gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+        gguf_context * gctx = gguf_init_from_file(params.speculative.draft.mparams.path.c_str(), gp);
+        if (gctx) {
+            const int kid = gguf_find_key(gctx, "general.architecture");
+            if (kid >= 0 && strcmp(gguf_get_val_str(gctx, kid), "dflash") == 0) {
+                params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK };
+            }
+            gguf_free(gctx);
         }
     }
 

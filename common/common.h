@@ -167,6 +167,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,   // self-speculative decoding with 3-level n-gram cache
     COMMON_SPECULATIVE_TYPE_DRAFT_REMOTE,  // draft model running on a remote llama-draft-server
+    COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK, // local DFlash/DSpark draft model (Inkling 2, DeepSeek-V4)
     COMMON_SPECULATIVE_TYPE_COUNT          // number of types, unknown type
 };
 
@@ -371,8 +372,20 @@ struct common_params_speculative {
         });
     }
 
+    bool has_draft_remote() const {
+        return std::any_of(types.begin(), types.end(), [](auto t) {
+            return t == COMMON_SPECULATIVE_TYPE_DRAFT_REMOTE;
+        });
+    }
+
+    bool has_draft_dspark() const {
+        return std::any_of(types.begin(), types.end(), [](auto t) {
+            return t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+        });
+    }
+
     uint32_t need_n_rs_seq() const {
-        return has_draft_mtp() ? draft.n_max : 0u;
+        return (has_draft_mtp() || has_draft_remote() || has_draft_dspark()) ? draft.n_max : 0u;
     }
 };
 
