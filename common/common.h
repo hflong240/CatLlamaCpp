@@ -310,6 +310,9 @@ struct common_params_speculative_draft {
 
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
 
+    // sample the draft and verify by rejection sampling instead of argmax and match
+    bool probabilistic = false;
+
     common_params_model mparams;
 
     // endpoint (host:port) of a remote llama-draft-server; used by the draft-remote implementation

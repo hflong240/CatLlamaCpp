@@ -17,11 +17,13 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <random>
 
 #ifdef _WIN32
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -1636,6 +1638,10 @@ struct common_speculative_impl_draft_dspark : public common_speculative_impl {
 
     struct seq_state {
         std::deque<feat_row> pending;
+
+        // markov draws: one generator per sequence, reseeded per request
+        std::mt19937 rng;
+        int64_t     draw_seed = -1;
     };
 
     std::vector<seq_state> states;
@@ -1695,6 +1701,12 @@ struct common_speculative_impl_draft_dspark : public common_speculative_impl {
             throw std::runtime_error("DSpark draft has no confidence head: please set --spec-draft-p-min 0");
         }
 
+        // the in-graph draws need the markov context state on every draft row
+        if (this->params.probabilistic && (!has_markov || sample_from_anchor)) {
+            LOG_WRN("%s: probabilistic drafting requires the markov-context block layout, using greedy\n", __func__);
+            this->params.probabilistic = false;
+        }
+
         for (const int32_t lid : target_layers) {
             if (lid < 0 || lid > (int32_t) llama_model_n_layer(model_tgt)) {
                 throw std::runtime_error("draft-dspark: target layer is out of range");
@@ -1715,8 +1727,9 @@ struct common_speculative_impl_draft_dspark : public common_speculative_impl {
 
         states.resize(n_seq);
 
-        LOG_INF("%s: - draft: block_size=%d, n_swa=%d, target_layers=%zu, sample_from_anchor=%d, markov=%d\n",
-                __func__, block_size, n_swa, target_layers.size(), (int) sample_from_anchor, (int) has_markov);
+        LOG_INF("%s: - draft: block_size=%d, n_swa=%d, target_layers=%zu, sample_from_anchor=%d, markov=%d, probabilistic=%d\n",
+                __func__, block_size, n_swa, target_layers.size(), (int) sample_from_anchor, (int) has_markov,
+                (int) this->params.probabilistic);
     }
 
     ~common_speculative_impl_draft_dspark() override {
@@ -1727,6 +1740,8 @@ struct common_speculative_impl_draft_dspark : public common_speculative_impl {
     void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
         if (seq_id >= 0 && seq_id < (llama_seq_id) states.size()) {
             states[seq_id].pending.clear();
+            // reseed per request rather than per round, or two identical requests differ
+            states[seq_id].draw_seed = -1;
         }
     }
 
@@ -1874,6 +1889,13 @@ struct common_speculative_impl_draft_dspark : public common_speculative_impl {
             }
         }
 
+        const int32_t row_beg = sample_from_anchor ? 0 : 1;
+        const int32_t n_block = n_draft + (sample_from_anchor ? 0 : 1);
+
+        // probabilistic drafting: the graph draws each draft token from q, the target verifies by rejection
+        const bool sampled = params.probabilistic && has_markov && !sample_from_anchor &&
+                dp.result_q != nullptr && dp.temp > 0.0f;
+
         if (has_markov) {
             llama_synchronize(ctx_dft);
             const float * f_rnn = llama_get_embeddings_nextn(ctx_dft);
@@ -1882,7 +1904,27 @@ struct common_speculative_impl_draft_dspark : public common_speculative_impl {
             }
             const int32_t n_last = (int32_t) std::min((size_t) n_ubatch, fpos.size());
             std::memcpy(blk_batch.embd, f_rnn + (size_t) (n_last - 1) * n_embd, (size_t) n_embd * sizeof(float));
-            std::fill(blk_batch.embd + n_embd, blk_batch.embd + (size_t) (n_draft + 1)*n_embd, 0.0f);
+            std::fill(blk_batch.embd + n_embd, blk_batch.embd + (size_t) n_block*n_embd, 0.0f);
+
+            if (sampled) {
+                auto & st = states[seq_id];
+                if (st.draw_seed != (int64_t) dp.seed) {
+                    st.draw_seed = dp.seed;
+                    // the default seed means random; mixed so it differs from the target's
+                    st.rng.seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
+                }
+                std::uniform_real_distribution<double> uni(0.0, 1.0);
+                for (int32_t i = row_beg; i < n_block; ++i) {
+                    // u in [0, 1): a draw in double can round up to 1 in float
+                    const float u = std::min((float) uni(st.rng), std::nextafter(1.0f, 0.0f));
+                    blk_batch.embd[(size_t) i*n_embd + 0] = u;
+                    blk_batch.embd[(size_t) i*n_embd + 1] = 1.0f/dp.temp;
+                }
+            }
+        }
+
+        if (sampled) {
+            dp.result_q->clear();
         }
 
         for (auto & row : q) {
@@ -1891,7 +1933,6 @@ struct common_speculative_impl_draft_dspark : public common_speculative_impl {
             }
         }
 
-        const int32_t n_block = n_draft + (sample_from_anchor ? 0 : 1);
         common_batch_clear(blk_batch);
         for (int32_t i = 0; i < n_block; ++i) {
             common_batch_add(blk_batch, i == 0 ? dp.id_last : mask_token_id, dp.n_past + i, { seq_id }, true);
@@ -1905,25 +1946,51 @@ struct common_speculative_impl_draft_dspark : public common_speculative_impl {
         auto & result = *dp.result;
         result.clear();
 
-        const int32_t row_beg = sample_from_anchor ? 0 : 1;
-        for (int32_t i = 0; i < n_draft; ++i) {
-            const float * logits = llama_get_logits_ith(ctx_dft, i + row_beg);
-            if (logits == nullptr) {
-                break;
+        if (sampled) {
+            llama_synchronize(ctx_dft);
+            const float * draws = llama_get_embeddings_nextn(ctx_dft);
+            if (draws == nullptr) {
+                return;
             }
-            int32_t id   = 0;
-            float   best = logits[0];
-            for (int32_t v = 1; v < n_vocab; ++v) {
-                if (logits[v] > best) {
-                    best = logits[v];
-                    id   = v;
+            for (int32_t i = row_beg; i < n_block; ++i) {
+                const float * row = draws + (size_t) i * n_embd;
+                const int32_t n_cand = (int32_t) row[1];
+                if (n_cand <= 0 || n_cand > 64) {
+                    result.clear();
+                    dp.result_q->clear();
+                    return;
                 }
+                auto & cand = dp.result_q->emplace_back();
+                cand.reserve(n_cand);
+                for (int32_t k = 0; k < n_cand; ++k) {
+                    const float p = row[2 + n_cand + k];
+                    cand.push_back({ (llama_token) row[2 + k], std::log(p), p });
+                }
+                result.push_back((llama_token) row[0]);
             }
-            result.push_back((llama_token) id);
+        } else {
+            for (int32_t i = 0; i < n_draft; ++i) {
+                const float * logits = llama_get_logits_ith(ctx_dft, i + row_beg);
+                if (logits == nullptr) {
+                    break;
+                }
+                int32_t id   = 0;
+                float   best = logits[0];
+                for (int32_t v = 1; v < n_vocab; ++v) {
+                    if (logits[v] > best) {
+                        best = logits[v];
+                        id   = v;
+                    }
+                }
+                result.push_back((llama_token) id);
+            }
         }
 
         if ((int32_t) result.size() < std::max(0, std::min(params.n_min, n_draft))) {
             result.clear();
+            if (dp.result_q) {
+                dp.result_q->clear();
+            }
         }
     }
 
@@ -2792,6 +2859,9 @@ void common_speculative_draft(common_speculative * spec) {
                     if (!result.empty() && (int) result.size() > dp.n_max) {
                         LOG_DBG("%s: truncating draft to %d tokens\n", __func__, dp.n_max);
                         result.resize(dp.n_max);
+                        if (dp.result_q) {
+                            dp.result_q->resize(result.size());
+                        }
                     }
                 }
 
