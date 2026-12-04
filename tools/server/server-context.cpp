@@ -3226,11 +3226,17 @@ private:
 
                         // process the last few tokens of the prompt separately in order to allow for a checkpoint to be created.
                         // create checkpoints that many tokens before the end of the prompt:
+                        //  - 4 + n_ubatch + n_swa  (SWA models only; survives into the next turn)
                         //  - 4 + n_ubatch
                         //  - 4
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
                         if (do_checkpoint) {
-                            static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
+                            // For SWA models the next (often append-only, e.g. agent/tool) turn has
+                            // pos_min_thold = pos_next - n_swa, so any checkpoint within n_swa of the end
+                            // is always invalidated and the slot re-prefills from the last user message.
+                            // The extra, deeper checkpoint (> n_swa before the end) stays usable. For
+                            // non-SWA models n_swa == 0, so this matches the previous behavior.
+                            static const int checkpoint_offsets[] = {4 + n_ubatch + n_swa, 4 + n_ubatch, 4};
 
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {
@@ -3249,7 +3255,8 @@ private:
                     // the number of tokens added to the batch for the current slot
                     const auto n_tokens_cur = batch.n_tokens - n_tokens_prev;
 
-                    const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
+                    // "near the end" is widened by n_swa so the deeper SWA checkpoint above is allowed
+                    const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch + n_swa;
 
                     // entire prompt has been processed
                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
@@ -3290,7 +3297,11 @@ private:
                         const bool is_allowed =
                             !n_before_user_known ||
                             is_on_user ||
-                            (is_after_user && near_prompt_end);
+                            (is_after_user && near_prompt_end) ||
+                            // SWA models need a checkpoint within n_swa of the end to avoid a full
+                            // re-prefill on the next append-only turn, even when it falls before the
+                            // last user message (e.g. long tool/assistant history in agent coding).
+                            (n_swa > 0 && near_prompt_end);
 
                         if (do_checkpoint && !is_allowed) {
                             do_checkpoint = false;
