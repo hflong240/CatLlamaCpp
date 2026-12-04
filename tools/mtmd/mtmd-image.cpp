@@ -1109,6 +1109,61 @@ bool mtmd_image_preprocessor_internvl::preprocess(const clip_image_u8 & img, cli
 }
 
 //
+// mtmd_image_preprocessor_inkling2v
+//
+
+bool mtmd_image_preprocessor_inkling2v::preprocess(const clip_image_u8 & input, clip_image_f32_batch & output) {
+    const int align = hparams.patch_size * hparams.n_merge;
+    clip_image_size size = input.get_size();
+
+    if (input.is_placeholder()) {
+        // used for memory estimation / warmup: just emit a placeholder of the right size
+        clip_image_f32_ptr res(clip_image_f32_init());
+        res->set_size({ CLIP_ALIGN(size.width, align), CLIP_ALIGN(size.height, align) }, /*is_placeholder=*/true, /*is_audio=*/false);
+        output.entries.push_back(std::move(res));
+        return true;
+    }
+
+    clip_image_u8 resized;
+    const bool too_large = hparams.image_max_pixels > 0 &&
+        int64_t(CLIP_ALIGN(size.width, align)) * CLIP_ALIGN(size.height, align) > hparams.image_max_pixels;
+    if (too_large) {
+        // the reference does not resize; this only bounds the number of image tokens
+        size = img_tool::calc_size_preserved_ratio(size, align, hparams.image_min_pixels, hparams.image_max_pixels);
+        img_tool::resize(input, resized, size, hparams.image_resize_algo, PAD_NONE);
+    }
+    const clip_image_u8 & img = too_large ? resized : input;
+
+    const int width  = CLIP_ALIGN(size.width,  align);
+    const int height = CLIP_ALIGN(size.height, align);
+
+    // Pad bottom-right. The padding value (-1.0 before normalization) matches the reference's
+    // fused rescale and normalization, including negative padding.
+    std::vector<float> pixels((size_t) width * height * 3, -1.0f);
+    const auto & src = img.get_ro_buf();
+    for (int y = 0; y < size.height; ++y) {
+        const size_t row = (size_t) size.width * 3;
+        for (size_t k = 0; k < row; ++k) {
+            pixels[(size_t) y * width * 3 + k] = (float) src[(size_t) y * size.width * 3 + k];
+        }
+    }
+
+    clip_image_f32_ptr res(clip_image_f32_init());
+    res->set_size({ width, height }, /*is_placeholder=*/false, /*is_audio=*/false);
+    res->cpy_buf(pixels);
+
+    float mean[3], std[3];
+    for (int c = 0; c < 3; ++c) {
+        mean[c] = hparams.image_mean[c] * 255.0f;
+        std[c]  = hparams.image_std[c]  * 255.0f;
+    }
+    res->normalize(mean, std);
+
+    output.entries.push_back(std::move(res));
+    return true;
+}
+
+//
 // mtmd_image_preprocessor_deepseekocr
 //
 

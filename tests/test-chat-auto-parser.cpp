@@ -83,6 +83,8 @@ static void test_tagged_args_with_embedded_quotes(testing & t);
 
 static void test_role_markers_all_templates(testing & t);
 
+static void test_inkling(testing & t);
+
 int main(int argc, char * argv[]) {
     testing t(std::cout);
     t.verbose = true;
@@ -106,8 +108,73 @@ int main(int argc, char * argv[]) {
     t.test("normalize_quotes_to_json", test_normalize_quotes_to_json);
     t.test("tagged_args_embedded_quotes", test_tagged_args_with_embedded_quotes);
     t.test("role_markers_all_templates", test_role_markers_all_templates);
+    t.test("inkling", test_inkling);
 
     return t.summary();
+}
+
+static void test_inkling(testing & t) {
+    t.test("Inkling 2 content/reasoning/tool parsing", [](testing & t) {
+        std::ifstream fin("models/templates/Inkling-2-Mini.jinja", std::ios::binary);
+        std::ostringstream buf; buf << fin.rdbuf();
+        std::string src = buf.str();
+        if (!t.assert_true("Inkling template loaded", src.size() > 0)) return;
+
+        // EOS differs from the per-message terminator <|end_message|>; the specialized handler
+        // must strip <|end_message|> from content/reasoning while stopping on the real EOS.
+        auto tmpls = common_chat_templates_init(nullptr, src, "", "<|content_model_end_sampling|>");
+        common_chat_templates_inputs inputs;
+        inputs.use_jinja             = true;
+        inputs.add_generation_prompt = true;
+        inputs.reasoning_format      = COMMON_REASONING_FORMAT_AUTO;
+        inputs.enable_thinking       = true;
+        common_chat_tool tool;
+        tool.name        = "get_weather";
+        tool.description  = "Get weather";
+        tool.parameters   = R"({"type":"object","properties":{"city":{"type":"string"}},"required":["city"]})";
+        inputs.tools      = { tool };
+        common_chat_msg um; um.role = "user"; um.content = "Hi";
+        inputs.messages = { um };
+
+        auto params = common_chat_templates_apply(tmpls.get(), inputs);
+        // Template has no add_generation_prompt handling; the prompt is left as rendered and the
+        // model emits the leading <|message_model|> itself (so the generation prompt is empty).
+        t.assert_equal("generation prompt is empty", std::string(""), params.generation_prompt);
+
+        common_peg_arena arena; arena.load(params.parser);
+        common_chat_parser_params pp(params);
+
+        // Content: <|end_message|> and the content marker must be stripped.
+        auto m1 = common_chat_peg_parse(arena, "<|message_model|><|content_text|>Hello there<|end_message|>", false, pp);
+        t.assert_equal("content stripped of markers", std::string("Hello there"), m1.content);
+
+        // The leading <|message_model|> is optional (robust to whether the model emits it).
+        auto m1b = common_chat_peg_parse(arena, "<|content_text|>Hello there<|end_message|>", false, pp);
+        t.assert_equal("content parses without leading marker", std::string("Hello there"), m1b.content);
+
+        // Reasoning + content (each segment is re-introduced by <|message_model|>).
+        auto m2 = common_chat_peg_parse(arena,
+            "<|message_model|><|content_thinking|>let me think<|end_message|><|message_model|><|content_text|>Answer<|end_message|>", false, pp);
+        t.assert_equal("reasoning extracted", std::string("let me think"), m2.reasoning_content);
+        t.assert_equal("content after reasoning extracted", std::string("Answer"), m2.content);
+
+        // Tool call: <|message_model|><name><|content_invoke_tool_json|>{"name":"<name>","args":{...}}<|end_message|>
+        auto m3 = common_chat_peg_parse(arena,
+            "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"NYC\"}}<|end_message|>", false, pp);
+        if (t.assert_true("one tool call parsed", m3.tool_calls.size() == 1)) {
+            t.assert_equal("tool name", std::string("get_weather"), m3.tool_calls[0].name);
+            t.assert_true("tool args contain city", m3.tool_calls[0].arguments.find("NYC") != std::string::npos);
+        }
+
+        // Streaming: a partial content prefix must stream without leaking markers.
+        auto m4 = common_chat_peg_parse(arena, "<|message_model|><|content_text|>Partial resp", true, pp);
+        t.assert_equal("partial content streams", std::string("Partial resp"), m4.content);
+
+        // Max-tokens truncation: a final parse without the trailing <|end_message|> must still
+        // yield clean content rather than erroring.
+        auto m5 = common_chat_peg_parse(arena, "<|message_model|><|content_text|>No terminator", false, pp);
+        t.assert_equal("truncated content without terminator", std::string("No terminator"), m5.content);
+    });
 }
 
 static void test_marker_separation(testing & t) {

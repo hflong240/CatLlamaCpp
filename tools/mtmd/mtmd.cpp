@@ -475,6 +475,13 @@ struct mtmd_context {
                     ov_img_first      = false; // patches first, overview last
                     image_preproc = std::make_unique<mtmd_image_preprocessor_step3vl>(ctx_v);
                 } break;
+            case PROJECTOR_TYPE_INKLING2V:
+                {
+                    // the image goes in its own user message block (always user role)
+                    img_beg = "<|end_message|><|message_user|><|content_image|>";
+                    img_end = "<|end_message|><|message_user|><|content_text|>";
+                    image_preproc = std::make_unique<mtmd_image_preprocessor_inkling2v>(ctx_v);
+                } break;
             case PROJECTOR_TYPE_INTERNVL:
                 {
                     // <img> ... (image embeddings) ... </img>

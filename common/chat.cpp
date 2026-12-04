@@ -2229,6 +2229,127 @@ static json common_chat_extra_context() {
     return ctx;
 }
 
+// Inkling 2 - uses a per-segment structure that the differential autoparser cannot handle:
+//   * Every assistant segment is emitted as <|message_model|><marker>{payload}<|end_message|>
+//     where <marker> is <|content_thinking|> (reasoning), <|content_text|> (content), or
+//     <fn_name><|content_invoke_tool_json|> (tool call).
+//   * The per-segment terminator <|end_message|> is NOT the EOS token; generation stops on
+//     <|content_model_end_sampling|>. Because every segment (content, reasoning, tool call)
+//     ends with <|end_message|>, the differential analyzer factors it into the common suffix
+//     and never detects the content/reasoning wrappers (content is misdetected as PLAIN,
+//     leaking the control markers into the reply).
+//   * The template has no add_generation_prompt handling, so the model emits the leading
+//     <|message_model|> itself. We leave the prompt exactly as the template renders it and
+//     make that leading marker optional in the parser so parsing is robust either way.
+static common_chat_params common_chat_params_init_inkling_2(const common_chat_template &          tmpl,
+                                                            const autoparser::generation_params & inputs) {
+    common_chat_params data;
+
+    const std::string MM     = "<|message_model|>";
+    const std::string THINK  = "<|content_thinking|>";
+    const std::string TEXT   = "<|content_text|>";
+    const std::string INVOKE = "<|content_invoke_tool_json|>";
+    const std::string EM     = "<|end_message|>";
+    const std::string EOG    = "<|content_model_end_sampling|>";
+
+    data.prompt             = common_chat_template_direct_apply(tmpl, inputs);
+    data.format             = COMMON_CHAT_FORMAT_PEG_NATIVE;
+    data.supports_thinking  = true;
+    data.thinking_start_tag = THINK;
+    data.thinking_end_tag   = EM;
+    data.preserved_tokens   = {
+        MM, THINK, TEXT, INVOKE, EM, EOG,
+        "<|message_user|>", "<|message_system|>", "<|message_tool|>", "<|content_xml|>",
+    };
+
+    data.message_spans = common_chat_split_by_role(data.prompt, {
+        { "assistant", MM },
+        { "user",      "<|message_user|>" },
+        { "system",    "<|message_system|>" },
+        { "tool",      "<|message_tool|>" },
+    });
+
+    // Prefill / continuation: rebuild the prefilled assistant prefix manually (the template has
+    // no continuation handling). generation_prompt is prepended to the model output before parsing.
+    if (inputs.has_continuation()) {
+        const auto & msg = inputs.continue_msg;
+        std::string gp;
+        if (!msg.reasoning_content.empty()) {
+            gp = MM + THINK + msg.reasoning_content;
+            if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
+                gp += EM + MM + TEXT + msg.render_content();
+            }
+        } else if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
+            gp = MM + TEXT + msg.render_content();
+        }
+        if (!gp.empty()) {
+            data.generation_prompt = gp;
+            data.prompt += gp;
+        }
+    }
+
+    const bool has_tools         = inputs.tools.is_array() && !inputs.tools.empty();
+    const bool extract_reasoning = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+    const bool use_tools         = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+
+    auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+        // Each segment is introduced by <|message_model|>. The leading marker is optional: the
+        // first segment's marker is emitted by the model (or supplied by a continuation prefix),
+        // and PEG backtracking lets the right segment claim it.
+        auto opt_mm         = p.optional(p.literal(MM));
+        auto reasoning_body = extract_reasoning ? p.reasoning(p.until(EM)) : p.content(p.until(EM));
+        auto reasoning_seg  = p.optional(opt_mm + p.literal(THINK) + reasoning_body + p.optional(p.literal(EM)));
+        auto content_seg    = p.optional(opt_mm + p.literal(TEXT) + p.content(p.until(EM)) + p.optional(p.literal(EM)));
+        auto trailing       = p.optional(p.literal(EOG)) + p.end();
+
+        if (!use_tools) {
+            return reasoning_seg + content_seg + trailing;
+        }
+
+        auto tool_choice = p.choice();
+        foreach_function(inputs.tools, [&](const json & tool) {
+            const auto & function = tool.at("function");
+            std::string  name     = function.at("name");
+            const auto & schema   = function.contains("parameters") ? function.at("parameters") : json::object();
+
+            // <|message_model|><name><|content_invoke_tool_json|>{"name":"<name>","args":{<args>}}<|end_message|>
+            auto tool_fn = p.tool(
+                p.tool_open(
+                    opt_mm + p.tool_name(p.literal(name)) + p.literal(INVOKE) +
+                    p.literal("{") + p.space() + p.literal("\"name\"") + p.space() + p.literal(":") + p.space() +
+                    p.literal("\"" + name + "\"") + p.space() + p.literal(",") + p.space() +
+                    p.literal("\"args\"") + p.space() + p.literal(":")) +
+                p.tool_args(p.schema(p.json(), "tool-" + name + "-schema", schema)) +
+                p.tool_close(p.space() + p.literal("}") + p.literal(EM)));
+
+            tool_choice |= p.rule("tool-" + name, tool_fn);
+        });
+
+        int min_calls = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? 1 : 0;
+        int max_calls = inputs.parallel_tool_calls ? -1 : 1;
+        auto tool_calls = p.trigger_rule("tool-call", p.repeat(tool_choice, min_calls, max_calls));
+
+        return reasoning_seg + content_seg + tool_calls + trailing;
+    });
+
+    data.parser = parser.save();
+
+    const bool include_grammar = use_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+    if (include_grammar) {
+        data.grammar_lazy = false;
+        data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
+            foreach_function(inputs.tools, [&](const json & tool) {
+                const auto & function = tool.at("function");
+                auto         schema   = function.contains("parameters") ? function.at("parameters") : json::object();
+                builder.resolve_refs(schema);
+            });
+            parser.build_grammar(builder, data.grammar_lazy);
+        });
+    }
+
+    return data;
+}
+
 std::optional<common_chat_params> common_chat_try_specialized_template(
         const common_chat_template &          tmpl,
         const std::string &                   src,
@@ -2239,6 +2360,14 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
         src.find("[ARGS]") != std::string::npos && src.find("[CALL_ID]") == std::string::npos) {
         LOG_DBG("Using specialized template: Ministral/Magistral Large 3\n");
         return common_chat_params_init_ministral_3(tmpl, params);
+    }
+
+    // Inkling 2 - per-segment <|message_model|>...<|end_message|> structure with a distinct EOS
+    // token (<|content_model_end_sampling|>); needs a dedicated handler (see above).
+    if (src.find("<|content_model_end_sampling|>") != std::string::npos &&
+        src.find("<|content_invoke_tool_json|>") != std::string::npos) {
+        LOG_DBG("Using specialized template: Inkling 2\n");
+        return common_chat_params_init_inkling_2(tmpl, params);
     }
 
     // GPT-OSS - has unique channel-based structure that needs dedicated handler
