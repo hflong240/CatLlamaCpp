@@ -4841,6 +4841,40 @@ static bool llama_moe_stage_start_locked(llama_moe_layer_cache * c,
     return true;
 }
 
+// A quantized matmul may read past the end of a row, up to the backend's row padding. In a staged slab
+// that reaches the first bytes of the next expert, or the padding after the last one. An expert this
+// forward did not stage holds another layer's bytes there, so zero them: an all-zero block is valid
+// for every quantization type.
+static void llama_moe_stage_clear_overread(const llama_moe_stage_job * job) {
+    llama_moe_layer_cache * c = job->c;
+    if (!c || (int) c->stage_have.size() != job->n_expert) { return; }
+    // A hint job leaves the experts it skipped unwritten; any other job writes every listed expert,
+    // whether or not it marks them.
+    std::vector<char> have = c->stage_have;
+    if (!job->ram_only) {
+        for (const int32_t e : job->experts) {
+            if (e >= 0 && e < job->n_expert) { have[(size_t) e] = 1; }
+        }
+    }
+    for (int pi = 0; pi < job->n_proj; ++pi) {
+        const ggml_tensor * dst = c->stage_proj[job->parity][(size_t) pi];
+        const size_t stride = (size_t) c->proj[(size_t) pi].stride;
+        const size_t pad = std::min(ggml_backend_buft_get_alloc_size(g_stage_buft, dst) - ggml_nbytes(dst), stride);
+        if (pad == 0) { continue; }
+        const std::vector<char> zeros(pad, 0);
+        // one-expert view, so the write can also target the padding after the last expert
+        ggml_tensor head = *dst;
+        head.ne[2] = 1;
+        head.nb[3] = head.nb[2];
+        for (int e = 0; e < job->n_expert; ++e) {
+            if (!have[(size_t) e] || (e + 1 < job->n_expert && have[(size_t) e + 1])) { continue; }
+            head.data = (char *) dst->data + (size_t) (e + 1) * stride;
+            ggml_backend_tensor_set_async(g_stage_backend, &head, zeros.data(), 0, pad);
+        }
+        ggml_backend_synchronize(g_stage_backend); // zeros must outlive the copies
+    }
+}
+
 static void llama_moe_stage_finish(llama_moe_stage_job * job) {
     if (!job) { return; }
     for (auto & th : job->threads) { th.join(); }
@@ -4858,6 +4892,7 @@ static void llama_moe_stage_finish(llama_moe_stage_job * job) {
             }
         }
     }
+    llama_moe_stage_clear_overread(job);
     const uint64_t bytes = job->bytes.load();
     const uint64_t ram   = job->ram_experts.load();
     const uint64_t vram  = job->vram_experts.load();
@@ -5006,8 +5041,8 @@ static void llama_moe_prefill_stage_gate_cb(ggml_tensor * dst, int ith, int nth,
 
     // Union mode: the hint job, if any, staged this layer's RAM/VRAM-resident experts one layer
     // ahead. Anything it did not cover is staged here: the union of the experts this layer actually
-    // routed to. Unselected experts keep whatever the buffer held; mul_mat_id skips experts with no
-    // routed tokens.
+    // routed to. Unselected experts keep whatever the buffer held, apart from the head a row over-read
+    // can reach (llama_moe_stage_clear_overread); mul_mat_id skips experts with no routed tokens.
     const bool have_ahead = llama_moe_prefill_stage_wait_pending(c);
     if (!have_ahead && (int) c->stage_have.size() == c->n_expert) {
         std::fill(c->stage_have.begin(), c->stage_have.end(), 0);
