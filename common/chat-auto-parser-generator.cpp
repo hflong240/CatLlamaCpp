@@ -482,6 +482,9 @@ common_peg_parser analyze_tools::build_tool_parser_tag_tagged(parser_build_conte
 
     if (!require_tools) {
         tool_calls = p.optional(tool_calls);
+    } else if (tmpl && tmpl->source().find("reasoning_effort == 'off'") != std::string::npos) {
+        // Start a required Qwen4 call as soon as the thinking block closes.
+        return ctx.reasoning_parser + tool_calls + p.end();
     }
 
     std::string trigger_marker       = !format.section_start.empty() ? format.section_start : format.per_call_start;

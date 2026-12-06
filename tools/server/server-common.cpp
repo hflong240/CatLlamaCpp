@@ -1087,6 +1087,14 @@ json oaicompat_chat_params_parse(
         throw std::invalid_argument("invalid type for \"enable_thinking\" (expected boolean, got string)");
     }
 
+    if (body.contains("reasoning_effort") &&
+        common_chat_templates_source(opt.tmpls.get()).find("reasoning_effort == 'off'") != std::string::npos) {
+        const auto effort = body.at("reasoning_effort").get<std::string>();
+        inputs.enable_thinking = effort != "off" && effort != "none";
+        inputs.chat_template_kwargs["enable_thinking"] = json(inputs.enable_thinking).dump();
+        inputs.chat_template_kwargs["reasoning_effort"] = json(inputs.enable_thinking ? effort : "off").dump();
+    }
+
     inputs.force_pure_content = opt.force_pure_content;
 
     // Apply chat template to the list of messages
