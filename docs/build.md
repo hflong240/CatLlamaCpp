@@ -270,6 +270,21 @@ The environment variable [`CUDA_SCALE_LAUNCH_QUEUES`](https://docs.nvidia.com/cu
 
 Consider setting `CUDA_SCALE_LAUNCH_QUEUES=4x`, which increases the CUDA command buffer to 4 times its default size. This optimization is particularly beneficial for **Multi-GPU setups with pipeline parallelism**, where it significantly improves prompt processing throughput by allowing more operations to be enqueued across GPUs.
 
+#### GGML_CUDA_MMQ_PREC
+
+Select the activation precision for CUDA quantized matrix multiplication with NVFP4 or MXFP4
+weights. The default, `auto`, reads `general.tensor_extra.name` and `general.tensor_extra.prec_a4`
+from the GGUF. A false value requests Q8 activations for that tensor. `q8` overrides all FP4
+matrix multiplications using MMQ. `q4` selects native FP4 activations on supported Blackwell
+devices. This option leaves the weight files unchanged. MMVQ uses Q8 activations.
+
+#### GGML_CUDA_MMQ_FEW
+
+On Blackwell, dense Q4_K, Q5_K and NVFP4 (W4A8) matrix multiplications can use the
+[upstream few-row kernel](https://github.com/ggml-org/llama.cpp/blob/b13489/ggml/src/ggml-cuda/mmq-few.cu)
+for up to 24 columns. Unsupported shapes use the regular dispatch. Set `GGML_CUDA_MMQ_FEW=0`
+before starting the process to disable the few-row path for comparisons.
+
 #### GGML_CUDA_FORCE_CUBLAS_COMPUTE_32F
 
 Use `GGML_CUDA_FORCE_CUBLAS_COMPUTE_32F` environment variable to use FP32 compute type on all GPUs in FP16 cuBLAS for preventing possible numerical overflows in exchange for slower prompt processing (small impact on RTX PRO/Datacenter products and significant on GeForce products).

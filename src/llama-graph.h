@@ -143,6 +143,19 @@ public:
     const int64_t n_embd = 0;
 };
 
+// Original batch rows for the target scatter and the draft gather.
+class llm_graph_input_batch_idxs : public llm_graph_input_i {
+public:
+    llm_graph_input_batch_idxs() = default;
+    virtual ~llm_graph_input_batch_idxs() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * idxs = nullptr; // I64 for set_rows, I32 for get_rows
+};
+
 class llm_graph_input_pos : public llm_graph_input_i {
 public:
     llm_graph_input_pos(uint32_t n_pos_per_embd) : n_pos_per_embd(n_pos_per_embd) {}
@@ -728,6 +741,9 @@ struct llm_graph_params {
 
     llm_graph_cb cb;
 
+    ggml_tensor * layer_inp_dev = nullptr;
+    ggml_tensor * layer_inp_src = nullptr;
+
     llm_graph_result * res;
 
 
@@ -788,6 +804,8 @@ struct llm_graph_params {
         }
 
         return
+            layer_inp_dev == other.layer_inp_dev &&
+            layer_inp_src == other.layer_inp_src &&
             cparams.embeddings  == other.cparams.embeddings  &&
             cparams.causal_attn == other.cparams.causal_attn &&
             arch  == other.arch  &&
@@ -819,7 +837,7 @@ public:
     void reset();
 
     void set_inputs(const llama_ubatch * ubatch);
-    void set_outputs();
+    void set_outputs(bool device_features = false);
 
     // try to update the existing graph result using the new graph parameters in order to reuse it
     // this can only be done if we determine that the resulting graph using the new graph parameters
@@ -931,6 +949,11 @@ struct llm_graph_context {
     std::map<llama_seq_id, llama_sampler *> samplers;
 
     const llm_graph_cb & cb_func;
+
+    ggml_tensor * layer_inp_dev;
+    ggml_tensor * layer_inp_src;
+
+    void build_layer_inp_dev() const;
 
     llm_graph_result * res;
 

@@ -89,6 +89,7 @@ struct llama_context {
     float * get_embeddings_nextn_ith(int32_t i);
 
     float * get_embeddings_layer_inp(uint32_t lid);
+    bool    enable_dflash_device();
     void    set_embeddings_layer_inp(uint32_t lid, bool enable);
 
     // force the next decode to rebuild the compute graph (e.g. after installing external weights)
@@ -143,7 +144,7 @@ struct llama_context {
                        ggml_status & ret);
 
     int encode(const llama_batch & batch_inp);
-    int decode(const llama_batch & batch_inp);
+    int decode(const llama_batch & batch_inp, int32_t first_feature_row = -1);
 
     //
     // state save/load
@@ -249,7 +250,8 @@ public:
 
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx,
+        bool split_only = false, size_t * sizes = nullptr, bool feature_input = false);
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
@@ -298,6 +300,17 @@ private:
 
     // per-layer target features for dflash (one buffer per enabled layer)
     std::vector<buffer_view<float>> embd_layer_inp;
+
+    // The target owns the packed layer inputs. The local drafter reads them via ctx_other.
+    ggml_context_ptr        ctx_layer_inp_dev;
+    ggml_backend_buffer_ptr buf_layer_inp_dev;
+    ggml_tensor *           layer_inp_dev = nullptr;
+    ggml_backend_t          layer_inp_backend = nullptr;
+    ggml_backend_t          layer_inp_reader = nullptr;
+    ggml_backend_event_ptr  ev_layer_inp_written;
+    ggml_backend_event_ptr  ev_layer_inp_read;
+    bool                    ev_layer_inp_read_recorded = false;
+    uint32_t                layer_inp_n_rows = 0;
 
     struct sampling_info {
         // !samplers.empty() to check if any samplers are active

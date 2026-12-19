@@ -876,8 +876,9 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
 
         LLAMA_LOG_DEBUG("%s: applying K-shift\n", __func__);
 
-        // apply K-shift if needed
-        if (hparams.rope_type != LLAMA_ROPE_TYPE_NONE) {
+        // Muse Glimmer applies RoPE only to the sliding-window cache.
+        const bool no_rope = model.arch == LLM_ARCH_MUSE_GLIMMER && swa_type == LLAMA_SWA_TYPE_NONE;
+        if (!layers.empty() && !no_rope && hparams.rope_type != LLAMA_ROPE_TYPE_NONE) {
             ggml_backend_sched_reset(sched);
 
             auto * res = lctx->get_gf_res_reserve();

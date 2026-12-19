@@ -219,7 +219,12 @@ struct llama_hparams {
     // output embedding dimension (0 = use n_embd)
     uint32_t n_embd_out_impl = 0;
 
-    uint32_t dflash_block_size = 0;
+    uint32_t dflash_block_size       = 0;
+    uint32_t dflash_conv_kernel_size = 0;
+    uint32_t dflash_conv_group_size  = 0;
+    uint32_t dflash_selector_rank    = 0;
+    uint32_t dflash_selector_top_k   = 0;
+    bool     dflash_softcap_post     = false; // DFlash2 softcaps the selector scores instead of the logits
     bool     dspark_f_rnn      = false; // DSpark markov head reads the context state (Inkling2 f_rnn)
 
     // llama4 smallthinker

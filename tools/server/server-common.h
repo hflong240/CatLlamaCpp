@@ -194,7 +194,7 @@ public:
     // for compatibility with speculative decoding, ctx shift, slot save/load
     const llama_tokens & get_tokens() const;
 
-    llama_tokens get_text_tokens() const;
+    llama_tokens get_text_tokens(llama_token media_id = LLAMA_TOKEN_NULL) const;
 
     // for compatibility with speculative decoding
     void set_token(llama_pos pos, llama_token id);
@@ -224,7 +224,8 @@ public:
                 size_t idx,
                 llama_pos pos,
                 int32_t seq_id,
-                size_t & n_tokens_out) const;
+                size_t & n_tokens_out,
+                struct common_speculative * spec = nullptr) const;
 
     server_tokens clone() const;
 };

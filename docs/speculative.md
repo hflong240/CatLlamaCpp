@@ -13,6 +13,79 @@ The `llama-server` application supports several implementations of speculative d
 A much smaller model (called the _draft model_) generates drafts.
 A draft model is the most used approach in speculative decoding.
 
+### Muse Glimmer 1.5 (`draft-dflash2`)
+
+This fork backports the GGUF runtime from [llama.cpp b13489](https://github.com/ggml-org/llama.cpp/tree/b13489),
+including the [1.5 still image projector](https://github.com/ggml-org/llama.cpp/pull/35153),
+[DFlash2 sampling](https://github.com/ggml-org/llama.cpp/pull/30663) and the answer prefill
+from [PR 35191](https://github.com/ggml-org/llama.cpp/pull/35191).
+
+Run the following PowerShell commands from the repository root. Set `$dir` to the directory
+containing the main GGUF and the 1.5 projector. The NVFP4 file belongs in its `dflash` subdirectory.
+
+```powershell
+$dir = 'D:\Models\Muse-Glimmer-1.5'
+$target = Join-Path $dir 'Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf'
+$vision = Join-Path $dir 'mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf'
+$draft = Join-Path $dir 'dflash\dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf'
+$base = @('-m', $target, '--mmproj', $vision, '-c', '8192', '-np', '1', '-b', '1024', '-ub', '512',
+          '-ngl', '99', '-fa', 'on', '--fit', 'off', '--jinja', '--reasoning', 'off', '--host', '127.0.0.1')
+$spec = @('-md', $draft, '-ngld', '99', '--spec-type', 'draft-dflash2', '--spec-draft-n-max', '15')
+.\build\bin\Release\llama-server.exe @base @spec
+```
+
+- Use `@base` alone for regular decoding. Remove `--mmproj` and its path for text-only operation.
+- Use `--reasoning auto` to allow reasoning. The template supports `reasoning_effort` values
+  `low`, `medium`, `high`, and `xhigh`. When thinking is off, requests without tools prefill the answer header.
+- The local draft shares token embeddings and the output head. Its 16 rows contain an anchor and
+  up to 15 proposals. The loader detects DFlash2 from the selector tensors when only `-md` is given.
+  Choose the depth explicitly for repeatable measurements. A lower `--spec-draft-n-max` or higher
+  `--spec-draft-p-min` can improve the fraction accepted while reducing tokens per second.
+- At nonzero temperature, use `--spec-draft-sampling probabilistic` to sample the selector and
+  verify with rejection sampling. Greedy verification is used at temperature zero.
+- For a separate greedy draft process on the same machine, first run
+  `llama-draft-server -m $draft -ngl 99 -fa on -c 8192 -np 1 --host 127.0.0.1 --port 8081`.
+  Then run `llama-server @base --spec-draft-remote 127.0.0.1:8081 --spec-draft-n-max 15`.
+  Both executables are in `build\bin\Release`. The target transfers two weights at startup
+  and sends the selected layer inputs for text and images during generation.
+
+#### Device feature transfer
+
+With a local DFlash2 draft on the same GPU, the target packs the selected layer inputs into
+one device buffer. The draft gathers the corresponding rows in batch order, including image
+embeddings. The buffer uses `4 * n_batch * n_embd * n_target_layers` bytes. For Glimmer 1.5
+with `-b 1024` this is 130 MiB. Check for `DFlash target features via device buffer` at startup.
+
+Set `LLAMA_DFLASH_DEV=0` before starting the process to compare against host copies. The host
+path is also used for unavailable device buffers, incompatible devices, non-ascending layer IDs
+and remote drafts. Use [GGML_CUDA_MMQ_PREC](build.md#ggml_cuda_mmq_prec) to control activation
+precision separately. The feature transfer and precision policy follow
+[llama.cpp b13489](https://github.com/ggml-org/llama.cpp/tree/b13489).
+
+#### Measuring throughput
+
+`scripts/bench-muse-glimmer.py` starts one localhost server at a time, checks arithmetic and
+newspaper OCR, runs a Chinese prompt and measures a 4096-token C++ prompt. Use
+`python scripts/bench-muse-glimmer.py $dir` for the default comparison. The optional
+`--bigcodebench` argument uses the public [Magnitude code:4k fixture](https://github.com/magnitudedev/magnitude/blob/ba5c8e927dae0c393e7d016fc698ca1f15f0af8d/inference/evaluation/fixtures/README.md)
+with its first probe, BigCodeBench/1139. It fits whole turns under 4096 tokens and withholds the
+reference answer. This can produce fewer than 4096 input tokens. The script verifies the pinned
+Parquet hash and uses the examples as text only.
+
+```powershell
+python -m pip install --target build/muse-pylibs duckdb
+$env:PYTHONPATH = 'build/muse-pylibs'
+$url = 'https://huggingface.co/datasets/bigcode/bigcodebench/resolve/b74c0d0bf70d2c0bc459be537895cca163007f1a/data/v0.1.4-00000-of-00001.parquet'
+curl.exe -fL $url -o build/muse-bigcodebench.parquet
+python scripts/bench-muse-glimmer.py $dir --bigcodebench build/muse-bigcodebench.parquet --depths 0 4 8 11 15 --reps 3
+```
+
+The test fixes the template date to 2026-12-19, temperature to zero, seed to 42, and disables
+prompt reuse. For the coding tasks it reports the median server decode rate across repeats.
+The JSON files under `build/muse-bench` include every run's wall time, prefill time, decode time,
+generated text and draft counts. Compute acceptance as `draft_n_accepted / draft_n`. Compare
+the number of tokens accepted per verification round as well as the fraction accepted.
+
 ### Remote Draft Model (`draft-remote`)
 
 The draft model can run on another machine while the target model and the
@@ -50,7 +123,7 @@ Notes:
 - `-c` and `-np` on the draft server must match the target server: the usable per-sequence
   context is `n_ctx / n_parallel` on both sides.
 - The draft server must support partial sequence removal (standard attention KV caches do).
-- Multimodal prompts are not supported by remote drafting; such requests fall back to no drafts.
+- Remote DFlash2 supports image prompts with Muse Glimmer 1.5. Other remote drafts skip multimodal prompts.
 - The protocol has no authentication; run it on a trusted LAN only. Use one draft server
   per target server, because sequences are addressed by slot id.
 - If the draft server is unreachable, the target server logs an error and disables remote
@@ -82,8 +155,8 @@ llama-server -m target.gguf -c 65536 -np 1 --spec-draft-remote 192.168.1.20:8081
 - `-fit off` is required on the draft server: the external target weights are not
   known during the fitting pass. (`llama-draft-server` now disables `-fit`
   automatically for a dflash GGUF.)
-- Only a `deepseek41` target is supported. The target layer indices must be
-  inside the target model.
+- DSpark supports `deepseek41`, `inkling2` and `inkling2_loop`. DFlash2 supports `muse-glimmer`.
+  Target layer indices must be inside the target model.
 - The draft server maps target positions into its own local range, so its `-c`
   only needs to cover the sliding window plus the number of tokens generated in
   one request - it does not need the target's prompt length. `-np` must still

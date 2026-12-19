@@ -151,6 +151,11 @@ struct mtmd_image_preprocessor_inkling2v : mtmd_image_preprocessor {
     bool preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) override;
 };
 
+struct mtmd_image_preprocessor_muse_glimmer : mtmd_image_preprocessor {
+    mtmd_image_preprocessor_muse_glimmer(const clip_ctx * ctx) : mtmd_image_preprocessor(ctx) {}
+    bool preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) override;
+};
+
 // DeepSeek-OCR-2: a 1024x1024 global view, plus InternVL-style 768x768 local
 // tiles when the image is larger than a tile in either dimension.
 struct mtmd_image_preprocessor_deepseekocr2 : mtmd_image_preprocessor {

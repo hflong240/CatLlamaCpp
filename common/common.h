@@ -167,7 +167,8 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,   // self-speculative decoding with 3-level n-gram cache
     COMMON_SPECULATIVE_TYPE_DRAFT_REMOTE,  // draft model running on a remote llama-draft-server
-    COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK, // local DFlash/DSpark draft model (Inkling 2, DeepSeek-V4)
+    COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,  // Inkling 2, DeepSeek-V4
+    COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2, // Muse Glimmer 1.5
     COMMON_SPECULATIVE_TYPE_COUNT          // number of types, unknown type
 };
 

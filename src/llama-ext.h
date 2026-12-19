@@ -107,6 +107,7 @@ LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
 LLAMA_API const int32_t * llama_model_target_layer_ids  (const struct llama_model * model);
 LLAMA_API uint32_t        llama_model_target_layer_ids_n(const struct llama_model * model);
 LLAMA_API uint32_t        llama_model_dflash_block_size (const struct llama_model * model);
+LLAMA_API uint32_t        llama_model_dflash_selector_top_k(const struct llama_model * model);
 LLAMA_API uint32_t        llama_model_n_embd_inp_enc    (const struct llama_model * model);
 
 // install a target weight (tok_embd or output) into an external buffer of a draft model
@@ -137,5 +138,9 @@ LLAMA_API struct ggml_tensor * llama_model_get_ext_source(const struct llama_mod
 LLAMA_API void llama_context_require_reserve(struct llama_context * ctx);
 
 // target layer input extraction (DSV4.1 / dspark)
+// Enable a local draft to inject contiguous rows of the most recent target batch.
+LLAMA_API bool llama_enable_dflash_device(struct llama_context * ctx_dft);
+LLAMA_API int32_t llama_decode_layer_inp(struct llama_context * ctx_dft, struct llama_batch batch, int32_t first_row);
+
 LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
 LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);

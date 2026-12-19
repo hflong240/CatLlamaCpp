@@ -52,6 +52,7 @@ struct llama_ubatch {
     int8_t       *  output;     // [n_tokens]         | i   | -
 
     struct data_t {
+        std::vector<int32_t>        batch_idxs; // source rows for DFlash device feature exchange
         std::vector<llama_token>    token;
         std::vector<float>          embd;
         std::vector<llama_pos>      pos;
@@ -81,7 +82,8 @@ public:
             const llama_memory_i * memory,
             uint32_t n_embd,
             uint32_t n_seq_max,
-            bool output_all);
+            bool output_all,
+            int32_t batch_idx_base = -1);
 
     const llama_batch & get_batch() const;
 
@@ -133,6 +135,7 @@ private:
     //       ref: https://github.com/ggml-org/llama.cpp/issues/13694#issuecomment-2983871762
     const uint32_t n_pos_per_embd;
 
+    int32_t  batch_idx_base = -1;
     uint32_t n_embd;
     uint32_t n_seq_max;
     uint32_t n_outputs;

@@ -79,7 +79,8 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"ngram-mod",     COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
     {"ngram-cache",   COMMON_SPECULATIVE_TYPE_NGRAM_CACHE},
     {"draft-remote",  COMMON_SPECULATIVE_TYPE_DRAFT_REMOTE},
-    {"draft-dspark",  COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK}
+    {"draft-dspark",  COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK},
+    {"draft-dflash2", COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2}
 };
 
 static std::string common_speculative_get_devices_str(const std::vector<ggml_backend_dev_t> & devices) {
@@ -262,6 +263,7 @@ struct common_speculative_impl {
     virtual bool need_embd() const = 0;
 
     // true if this implementation requires the target context to extract pre-norm embeddings
+    virtual bool is_dflash2() const { return type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2; }
     virtual bool need_embd_nextn() const { return false; }
 };
 
@@ -919,6 +921,10 @@ struct common_speculative_impl_draft_remote : public common_speculative_impl {
 
     // dflash / dspark remote sidecar
     bool dspark = false;
+    bool dflash2 = false;
+
+    bool is_dflash2() const override { return dflash2; }
+
     bool weights_sent = false;
     bool remote_weights_ready = false;
 
@@ -1077,15 +1083,17 @@ struct common_speculative_impl_draft_remote : public common_speculative_impl {
             // a restarted draft server has no weights: upload again on reconnect
             weights_sent = remote_weights_ready;
             if (dspark) {
+                const auto & df = j.at("dflash");
+                dflash2 = df.value("selector_top_k", 0) > 0;
                 char arch[64] = {};
                 const bool arch_ok = llama_model_meta_val_str(llama_get_model(params.ctx_tgt), "general.architecture", arch, sizeof(arch)) >= 0 &&
-                        (strcmp(arch, "deepseek41") == 0 || strcmp(arch, "inkling2") == 0 || strcmp(arch, "inkling2_loop") == 0);
+                        (dflash2 ? strcmp(arch, "muse-glimmer") == 0 :
+                         strcmp(arch, "deepseek41") == 0 || strcmp(arch, "inkling2") == 0 || strcmp(arch, "inkling2_loop") == 0);
                 if (!arch_ok) {
-                    LOG_ERR("%s: dspark remote drafting requires a deepseek41 or inkling2 target, got '%s'\n", __func__, arch);
+                    LOG_ERR("%s: incompatible target '%s' for remote draft\n", __func__, arch);
                     return false;
                 }
 
-                const auto & df = j.at("dflash");
                 block_size = df.value("block_size", 0);
                 n_swa      = df.value("n_swa", 0);
                 feat_dim   = df.value("n_embd_inp_enc", 0);
@@ -1106,7 +1114,7 @@ struct common_speculative_impl_draft_remote : public common_speculative_impl {
                 }
 
                 for (const int32_t lid : target_layers) {
-                    if (lid < 0 || lid > llama_model_n_layer(llama_get_model(params.ctx_tgt))) {
+                    if (lid < 0 || lid > llama_model_n_layer(llama_get_model(params.ctx_tgt)) - (dflash2 ? 1 : 0)) {
                         LOG_ERR("%s: dspark target layer %d is out of range\n", __func__, lid);
                         return false;
                     }
@@ -1117,8 +1125,8 @@ struct common_speculative_impl_draft_remote : public common_speculative_impl {
                 for (size_t i = 0; i < target_layers.size(); ++i) {
                     layers += (i ? ", " : "") + std::to_string(target_layers[i]);
                 }
-                LOG_INF("%s: remote draft is dspark (block_size=%d, layers=[%s], n_swa=%d)\n",
-                        __func__, block_size, layers.c_str(), n_swa);
+                LOG_INF("%s: remote draft is %s (block_size=%d, layers=[%s], n_swa=%d)\n",
+                        __func__, dflash2 ? "dflash2" : "dspark", block_size, layers.c_str(), n_swa);
 
                 // feature payloads for a full window can be several MB
                 client.set_read_timeout(60, 0);
@@ -1270,6 +1278,9 @@ struct common_speculative_impl_draft_remote : public common_speculative_impl {
             }
 
             auto & q = pending[seq_id];
+            while (dflash2 && !q.empty() && q.back().pos >= row.pos) {
+                q.pop_back();
+            }
             q.push_back(std::move(row));
 
             while (q.size() > keep) {
@@ -1411,7 +1422,8 @@ struct common_speculative_impl_draft_remote : public common_speculative_impl {
                     const char * e = getenv("LLAMA_SPEC_FEAT_F16");
                     return e && atoi(e) != 0;
                 }();
-                if (feat_f16) {
+                // Keep a full Glimmer window under the sidecar's 256 MiB JSON limit.
+                if (feat_f16 || (dflash2 && feat.size() * sizeof(float) > 190 * 1024 * 1024)) {
                     std::vector<ggml_fp16_t> h(feat.size());
                     ggml_fp32_to_fp16_row(feat.data(), h.data(), (int64_t) feat.size());
                     req["feat_f16"] = true;
@@ -1608,11 +1620,74 @@ struct common_speculative_impl_draft_remote : public common_speculative_impl {
     }
 };
 
-// state of self-speculation (simple implementation, not ngram-map)
-// local DSpark draft (dflash arch with markov context): the draft context lives in the same
-// process as the target; target layer inputs are extracted from the target context and injected
-// into the draft's own KV cache. This mirrors the llama-draft-server sidecar protocol locally.
-struct common_speculative_impl_draft_dspark : public common_speculative_impl {
+void common_dflash2_select(llama_context * ctx_dft, int32_t n_block_tokens, float p_min,
+                           common_speculative_draft_params & dp, std::mt19937 * rng) {
+    const llama_model * model = llama_get_model(ctx_dft);
+    const int32_t n_embd = llama_model_n_embd(model);
+    const int32_t selector_top_k = llama_model_dflash_selector_top_k(model);
+    const bool sample = rng && dp.result_q && dp.temp > 0.0f;
+    const float * lattice = llama_get_embeddings_nextn(ctx_dft);
+    GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
+
+    // greedy keeps temperature 1, sampling uses the target's
+    const float temp = sample ? dp.temp : 1.0f;
+
+    std::vector<float>   probs;
+    std::vector<int32_t> sorted_idx;
+
+    int32_t predecessor = 0;
+    for (int32_t i = 1; i < n_block_tokens; ++i) {
+        const float * row = lattice + (size_t) i * n_embd;
+        const int32_t top_k = selector_top_k;
+        const float * scores = row + top_k + (size_t) predecessor * top_k;
+
+        predecessor = (int32_t) std::distance(scores,
+                std::max_element(scores, scores + top_k));
+        if (p_min > 0.0f || sample) {
+            // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
+            probs.resize(top_k);
+            float sum = 0.0f;
+            for (int32_t k = 0; k < top_k; ++k) {
+                probs[k] = std::exp((scores[k] - scores[predecessor]) / temp);
+                sum += probs[k];
+            }
+            if (1.0f / sum < p_min) {
+                break;
+            }
+            for (int32_t k = 0; k < top_k; ++k) {
+                probs[k] /= sum;
+            }
+        }
+        if (sample) {
+            // ggml_top_k leaves candidates unordered, so walk them by token id to keep a seed's draft stable
+            sorted_idx.resize(top_k);
+            for (int32_t k = 0; k < top_k; ++k) {
+                sorted_idx[k] = k;
+            }
+            std::sort(sorted_idx.begin(), sorted_idx.end(), [row](int32_t a, int32_t b) { return row[a] < row[b]; });
+
+            // a round-off overshoot keeps the argmax, which has q > 0
+            double u = std::uniform_real_distribution<double>(0.0, 1.0)(*rng);
+            for (const int32_t k : sorted_idx) {
+                u -= probs[k];
+                if (u < 0.0) {
+                    predecessor = k;
+                    break;
+                }
+            }
+
+            auto & q = dp.result_q->emplace_back();
+            q.reserve(top_k);
+            for (int32_t k = 0; k < top_k; ++k) {
+                q.push_back({ (llama_token) row[k], scores[k], probs[k] });
+            }
+        }
+        dp.result->push_back((llama_token) row[predecessor]);
+    }
+}
+
+// Local DSpark and DFlash2 drafts inject target layer inputs into a separate KV cache.
+struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     common_params_speculative_draft params;
 
     llama_context * ctx_tgt = nullptr;
@@ -1624,7 +1699,9 @@ struct common_speculative_impl_draft_dspark : public common_speculative_impl {
     int32_t block_size  = 0;
     int32_t n_swa       = 0;
     int32_t feat_dim    = 0;
+    int32_t selector_top_k = 0;
 
+    bool use_dev_features   = false;
     bool sample_from_anchor = true;
     bool has_conf           = false;
     bool has_markov         = false;
@@ -1642,7 +1719,7 @@ struct common_speculative_impl_draft_dspark : public common_speculative_impl {
     struct seq_state {
         std::deque<feat_row> pending;
 
-        // markov draws: one generator per sequence, reseeded per request
+        // One generator per sequence, reseeded per request.
         std::mt19937 rng;
         int64_t     draw_seed = -1;
     };
@@ -1652,18 +1729,18 @@ struct common_speculative_impl_draft_dspark : public common_speculative_impl {
     llama_batch inj_batch = {};
     llama_batch blk_batch = {};
 
-    common_speculative_impl_draft_dspark(const common_params_speculative & params, uint32_t n_seq)
-        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK, n_seq)
+    common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq, common_speculative_type type)
+        : common_speculative_impl(type, n_seq)
         , params(params.draft)
     {
-        LOG_INF("%s: adding speculative implementation 'draft-dspark'\n", __func__);
+        LOG_INF("%s: adding speculative implementation '%s'\n", __func__, common_speculative_type_to_str(type).c_str());
         LOG_INF("%s: - n_max=%d, n_min=%d, p_min=%.2f\n", __func__, this->params.n_max, this->params.n_min, this->params.p_min);
 
         ctx_tgt = this->params.ctx_tgt;
         ctx_dft = this->params.ctx_dft;
 
         if (ctx_tgt == nullptr || ctx_dft == nullptr) {
-            throw std::runtime_error("draft-dspark requires both a target and a draft context");
+            throw std::runtime_error("dflash requires both a target and a draft context");
         }
 
         const llama_model * model_tgt = llama_get_model(ctx_tgt);
@@ -1698,30 +1775,53 @@ struct common_speculative_impl_draft_dspark : public common_speculative_impl {
         }
 
         if (block_size < 2 || n_tl == 0 || feat_dim <= 0) {
-            throw std::runtime_error("draft-dspark: invalid draft model metadata");
+            throw std::runtime_error("dflash: invalid draft model metadata");
         }
-        if (this->params.p_min > 0.0f && !has_conf) {
+        selector_top_k = (int32_t) llama_model_dflash_selector_top_k(model_dft);
+        if ((selector_top_k > 0) != (type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)) {
+            throw std::runtime_error("dflash: draft type does not match the draft model");
+        }
+        if (selector_top_k > 0) {
+            sample_from_anchor = false;
+            if (llama_model_meta_val_str(model_tgt, "general.architecture", buf, sizeof(buf)) < 0 ||
+                    std::strcmp(buf, "muse-glimmer") != 0) {
+                throw std::runtime_error("draft-dflash2 requires a Muse Glimmer target in this build");
+            }
+            if (mask_token_id < 0 || mask_token_id >= n_vocab || n_embd != (int32_t) llama_model_n_embd(model_tgt) ||
+                    n_vocab != llama_vocab_n_tokens(llama_model_get_vocab(model_tgt)) ||
+                    std::min(block_size - 1, this->params.n_max) + 1 > n_ubatch) {
+                throw std::runtime_error("draft-dflash2: incompatible mask, vocabulary, hidden size or ubatch");
+            }
+        } else if (this->params.p_min > 0.0f && !has_conf) {
             throw std::runtime_error("DSpark draft has no confidence head: please set --spec-draft-p-min 0");
         }
 
-        // the in-graph draws need the markov context state on every draft row
-        if (this->params.probabilistic && (!has_markov || sample_from_anchor)) {
+        // DSpark draws need the markov context state on every draft row.
+        if (!selector_top_k && this->params.probabilistic && (!has_markov || sample_from_anchor)) {
             LOG_WRN("%s: probabilistic drafting requires the markov-context block layout, using greedy\n", __func__);
             this->params.probabilistic = false;
         }
 
         for (const int32_t lid : target_layers) {
-            if (lid < 0 || lid > (int32_t) llama_model_n_layer(model_tgt)) {
-                throw std::runtime_error("draft-dspark: target layer is out of range");
+            if (lid < 0 || lid > (int32_t) llama_model_n_layer(model_tgt) - (selector_top_k ? 1 : 0)) {
+                throw std::runtime_error("dflash: target layer is out of range");
             }
             llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) lid, true);
         }
 
-        // the markov context keeps f_rnn on every injected row, so do not mask the nextn output
-        llama_set_embeddings_nextn(ctx_dft, true, !has_markov);
+        // The selector and the Markov state both need every row of the block.
+        llama_set_embeddings_nextn(ctx_dft, true, !has_markov && !selector_top_k);
         llama_set_causal_attn(ctx_dft, false); // block diffusion attends within the block
 
-        inj_batch = llama_batch_init(llama_n_batch(ctx_dft), n_embd, 1);
+        if (selector_top_k) {
+            const char * env = getenv("LLAMA_DFLASH_DEV");
+            const bool ordered = std::adjacent_find(target_layers.begin(), target_layers.end(),
+                    [](int32_t a, int32_t b) { return a >= b; }) == target_layers.end();
+            use_dev_features = ordered && !params.has_draft_remote() && (!env || atoi(env) != 0) && llama_enable_dflash_device(ctx_dft);
+            LOG_INF("%s: DFlash target features via %s\n", __func__, use_dev_features ? "device buffer" : "host copies");
+        }
+
+        inj_batch = llama_batch_init(n_ubatch, use_dev_features ? 0 : feat_dim, 1);
 
         blk_batch = llama_batch_init(llama_n_batch(ctx_dft), 0, 1);
         if (has_markov) {
@@ -1735,7 +1835,7 @@ struct common_speculative_impl_draft_dspark : public common_speculative_impl {
                 (int) this->params.probabilistic);
     }
 
-    ~common_speculative_impl_draft_dspark() override {
+    ~common_speculative_impl_draft_dflash() override {
         llama_batch_free(inj_batch);
         llama_batch_free(blk_batch);
     }
@@ -1753,6 +1853,10 @@ struct common_speculative_impl_draft_dspark : public common_speculative_impl {
             return true;
         }
 
+        if (use_dev_features) {
+            return inject_dflash2(batch, {});
+        }
+
         // the target layer inputs were queued asynchronously by the last target decode
         llama_synchronize(ctx_tgt);
 
@@ -1766,6 +1870,10 @@ struct common_speculative_impl_draft_dspark : public common_speculative_impl {
                 return true;
             }
             layer_ptr.push_back(p);
+        }
+
+        if (selector_top_k) {
+            return inject_dflash2(batch, layer_ptr);
         }
 
         const size_t keep = (size_t) std::max(block_size, n_swa) + 16;
@@ -1797,6 +1905,39 @@ struct common_speculative_impl_draft_dspark : public common_speculative_impl {
         return true;
     }
 
+    // Prefill and verification both produce target features. The server rolls back
+    // the two KV caches together after verifying the block.
+    bool inject_dflash2(const llama_batch & batch, const std::vector<const float *> & layer_ptr) {
+        for (int32_t beg = 0; beg < batch.n_tokens; ) {
+            const llama_seq_id seq_id = batch.seq_id[beg][0];
+            int32_t n = 1;
+            while (n < n_ubatch && beg + n < batch.n_tokens && batch.seq_id[beg + n][0] == seq_id) {
+                ++n;
+            }
+
+            inj_batch.n_tokens = n;
+            for (int32_t i = 0; i < n; ++i) {
+                const int32_t row = beg + i;
+                inj_batch.pos[i]       = batch.pos[row];
+                inj_batch.n_seq_id[i]  = 1;
+                inj_batch.seq_id[i][0] = seq_id;
+                inj_batch.logits[i]    = false;
+                for (size_t k = 0; k < layer_ptr.size(); ++k) {
+                    std::memcpy(inj_batch.embd + (size_t) i * feat_dim + k * n_embd,
+                            layer_ptr[k] + (size_t) row * n_embd, (size_t) n_embd * sizeof(float));
+                }
+            }
+            const int rc = use_dev_features ? llama_decode_layer_inp(ctx_dft, inj_batch, beg)
+                                            : llama_decode(ctx_dft, inj_batch);
+            if (rc != 0) {
+                LOG_ERR("%s: failed to inject target features\n", __func__);
+                return false;
+            }
+            beg += n;
+        }
+        return true;
+    }
+
     void draft(common_speculative_draft_params_vec & dparams) override {
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -1808,20 +1949,7 @@ struct common_speculative_impl_draft_dspark : public common_speculative_impl {
         }
     }
 
-    void draft_one(llama_seq_id seq_id, common_speculative_draft_params & dp) {
-        const int32_t n_max = dp.n_max >= 0 ? std::min(params.n_max, dp.n_max) : params.n_max;
-        const int32_t n_draft = std::min(n_max, sample_from_anchor ? block_size : block_size - 1);
-        if (n_draft <= 0 || seq_id < 0 || seq_id >= (llama_seq_id) states.size()) {
-            return;
-        }
-
-        llama_memory_t mem = llama_get_memory(ctx_dft);
-
-        if (!llama_memory_seq_rm(mem, seq_id, dp.n_past, -1)) {
-            // failed to remove the rejected tail; start a clean sequence
-            llama_memory_seq_rm(mem, seq_id, -1, -1);
-        }
-
+    int32_t inject_dspark(llama_seq_id seq_id, const common_speculative_draft_params & dp, llama_memory_t mem) {
         auto & q = states[seq_id].pending;
 
         // drop features from rejected draft positions
@@ -1854,7 +1982,7 @@ struct common_speculative_impl_draft_dspark : public common_speculative_impl {
                 }
             }
             if (last == nullptr) {
-                return; // no feature rows for the committed prefix yet
+                return 0; // no feature rows for the committed prefix yet
             }
             fpos.clear();
             feat.clear();
@@ -1888,15 +2016,41 @@ struct common_speculative_impl_draft_dspark : public common_speculative_impl {
 
             if (llama_decode(ctx_dft, inj_batch) != 0) {
                 LOG_ERR("%s: failed to inject target features\n", __func__);
-                return;
+                return 0;
             }
+        }
+
+        for (auto & row : q) {
+            if (row.pos < dp.n_past) {
+                row.sent = true;
+            }
+        }
+        return (int32_t) ((fpos.size() - 1) % n_ubatch + 1);
+    }
+
+    void draft_one(llama_seq_id seq_id, common_speculative_draft_params & dp) {
+        const int32_t n_max = dp.n_max >= 0 ? std::min(params.n_max, dp.n_max) : params.n_max;
+        const int32_t n_draft = std::min(n_max, sample_from_anchor ? block_size : block_size - 1);
+        if (n_draft <= 0 || seq_id < 0 || seq_id >= (llama_seq_id) states.size()) {
+            return;
+        }
+
+        llama_memory_t mem = llama_get_memory(ctx_dft);
+
+        if (!llama_memory_seq_rm(mem, seq_id, dp.n_past, -1)) {
+            // failed to remove the rejected tail; start a clean sequence
+            llama_memory_seq_rm(mem, seq_id, -1, -1);
+        }
+
+        const int32_t n_last = selector_top_k ? 0 : inject_dspark(seq_id, dp, mem);
+        if (!selector_top_k && n_last == 0) {
+            return;
         }
 
         const int32_t row_beg = sample_from_anchor ? 0 : 1;
         const int32_t n_block = n_draft + (sample_from_anchor ? 0 : 1);
 
-        // probabilistic drafting: the graph draws each draft token from q, the target verifies by rejection
-        const bool sampled = params.probabilistic && has_markov && !sample_from_anchor &&
+        const bool sampled = params.probabilistic && (has_markov || selector_top_k) && !sample_from_anchor &&
                 dp.result_q != nullptr && dp.temp > 0.0f;
 
         if (has_markov) {
@@ -1905,7 +2059,6 @@ struct common_speculative_impl_draft_dspark : public common_speculative_impl {
             if (f_rnn == nullptr) {
                 return;
             }
-            const int32_t n_last = (int32_t) std::min((size_t) n_ubatch, fpos.size());
             std::memcpy(blk_batch.embd, f_rnn + (size_t) (n_last - 1) * n_embd, (size_t) n_embd * sizeof(float));
             std::fill(blk_batch.embd + n_embd, blk_batch.embd + (size_t) n_block*n_embd, 0.0f);
 
@@ -1930,15 +2083,9 @@ struct common_speculative_impl_draft_dspark : public common_speculative_impl {
             dp.result_q->clear();
         }
 
-        for (auto & row : q) {
-            if (row.pos < dp.n_past) {
-                row.sent = true;
-            }
-        }
-
         common_batch_clear(blk_batch);
         for (int32_t i = 0; i < n_block; ++i) {
-            common_batch_add(blk_batch, i == 0 ? dp.id_last : mask_token_id, dp.n_past + i, { seq_id }, true);
+            common_batch_add(blk_batch, i == 0 ? dp.id_last : mask_token_id, dp.n_past + i, { seq_id }, !selector_top_k);
         }
 
         if (llama_decode(ctx_dft, blk_batch) != 0) {
@@ -1949,7 +2096,15 @@ struct common_speculative_impl_draft_dspark : public common_speculative_impl {
         auto & result = *dp.result;
         result.clear();
 
-        if (sampled) {
+        if (selector_top_k) {
+            auto & st = states[seq_id];
+            if (sampled && st.draw_seed != dp.seed) {
+                st.draw_seed = dp.seed;
+                // the default seed means random; mixed so it differs from the target's, as in spec_retune
+                st.rng.seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
+            }
+            common_dflash2_select(ctx_dft, n_block, params.p_min, dp, sampled ? &st.rng : nullptr);
+        } else if (sampled) {
             llama_synchronize(ctx_dft);
             const float * draws = llama_get_embeddings_nextn(ctx_dft);
             if (draws == nullptr) {
@@ -2507,6 +2662,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:     return "ngram-mod";
         case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:   return "ngram-cache";
         case COMMON_SPECULATIVE_TYPE_DRAFT_REMOTE:  return "draft-remote";
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2: return "draft-dflash2";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:  return "draft-dspark";
         default:                                    return "unknown";
     }
@@ -2555,6 +2711,7 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
             case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
             case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
                 n_max = std::max(n_max, std::max(0, spec->draft.n_max));
                 break;
@@ -2599,13 +2756,17 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         bool has_draft_remote = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_REMOTE)) && !params.draft.remote_endpoint.empty();
         bool has_draft_dspark = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)) && params.draft.ctx_dft != nullptr;
 
-        // with a local dflash draft and no explicit type, pick the DSpark implementation
-        if (!has_draft_dspark && enabled_configs == (1u << COMMON_SPECULATIVE_TYPE_NONE) && params.draft.ctx_dft != nullptr) {
+        bool has_draft_dflash2 = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)) != 0;
+        if (has_draft_dflash2 && (!params.draft.ctx_dft || has_draft_dspark)) {
+            throw std::runtime_error("draft-dflash2 requires a draft model and cannot be combined with draft-dspark");
+        }
+
+        if (enabled_configs == (1u << COMMON_SPECULATIVE_TYPE_NONE) && params.draft.ctx_dft != nullptr) {
             char arch[64] = {};
             if (llama_model_meta_val_str(llama_get_model(params.draft.ctx_dft), "general.architecture", arch, sizeof(arch)) >= 0 &&
                     std::strcmp(arch, "dflash") == 0) {
-                has_draft_dspark = true;
-                LOG_INF("%s: auto-selecting 'draft-dspark' for the dflash draft model\n", __func__);
+                has_draft_dflash2 = llama_model_dflash_selector_top_k(llama_get_model(params.draft.ctx_dft)) > 0;
+                has_draft_dspark = !has_draft_dflash2;
             }
         }
 
@@ -2620,7 +2781,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         }
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 11);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 12);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
@@ -2653,6 +2814,9 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         if (has_draft_remote) {
             configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_DRAFT_REMOTE, params));
         }
+        if (has_draft_dflash2) {
+            configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2, params));
+        }
         if (has_draft_dspark) {
             configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK, params));
         }
@@ -2680,8 +2844,9 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 impls.push_back(std::make_unique<common_speculative_impl_draft_remote>(config.params, n_seq));
                 break;
             }
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK: {
-                impls.push_back(std::make_unique<common_speculative_impl_draft_dspark>(config.params, n_seq));
+                impls.push_back(std::make_unique<common_speculative_impl_draft_dflash>(config.params, n_seq, config.type));
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE: {
@@ -2787,6 +2952,12 @@ bool common_speculative_process(common_speculative * spec, const llama_batch & b
     }
 
     return result;
+}
+
+bool common_speculative_has_dflash2(const common_speculative * spec) {
+    return spec && std::any_of(spec->impls.begin(), spec->impls.end(), [](const auto & impl) {
+        return impl->is_dflash2();
+    });
 }
 
 bool common_speculative_need_embd(common_speculative * spec) {

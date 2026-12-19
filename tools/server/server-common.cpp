@@ -4,6 +4,7 @@
 #include "llama.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
+#include "speculative.h"
 #include "chat.h"
 #include "base64.hpp"
 
@@ -399,12 +400,12 @@ const llama_tokens & server_tokens::get_tokens() const {
     return tokens;
 }
 
-llama_tokens server_tokens::get_text_tokens() const {
+llama_tokens server_tokens::get_text_tokens(llama_token media_id) const {
     llama_tokens res;
     res.reserve(tokens.size());
     for (llama_token t : tokens) {
-        if (t != LLAMA_TOKEN_NULL) {
-            res.push_back(t);
+        if (t != LLAMA_TOKEN_NULL || media_id != LLAMA_TOKEN_NULL) {
+            res.push_back(t != LLAMA_TOKEN_NULL ? t : media_id);
         }
     }
     return res;
@@ -537,7 +538,8 @@ int32_t server_tokens::process_chunk(
             size_t idx,
             llama_pos pos,
             int32_t seq_id,
-            size_t & n_tokens_out) const {
+            size_t & n_tokens_out,
+            common_speculative * spec) const {
     const auto & chunk = find_chunk(idx);
     const char * name = mtmd_input_chunk_get_type(chunk.get()) == MTMD_INPUT_CHUNK_TYPE_IMAGE
                         ? "image" : "audio";
@@ -545,13 +547,19 @@ int32_t server_tokens::process_chunk(
     int32_t n_batch = llama_n_batch(ctx);
     int64_t t0 = ggml_time_ms();
     llama_pos new_n_past; // unused for now
-    int32_t result = mtmd_helper_eval_chunk_single(mctx, ctx,
-        chunk.get(),
-        pos,
-        seq_id,
-        n_batch,
-        true, // logits last
-        &new_n_past);
+    int32_t result;
+    if (common_speculative_has_dflash2(spec)) {
+        result = mtmd_encode_chunk(mctx, chunk.get());
+        if (result == 0) {
+            auto post_decode = [](const llama_batch * batch, void * data) -> int32_t {
+                return common_speculative_process(static_cast<common_speculative *>(data), *batch) ? 0 : 1;
+            };
+            result = mtmd_helper_decode_image_chunk_with_callback(mctx, ctx, chunk.get(), mtmd_get_output_embd(mctx),
+                    pos, seq_id, n_batch, &new_n_past, post_decode, spec);
+        }
+    } else {
+        result = mtmd_helper_eval_chunk_single(mctx, ctx, chunk.get(), pos, seq_id, n_batch, true, &new_n_past);
+    }
     SRV_INF("%s processed in %" PRId64 " ms\n", name, ggml_time_ms() - t0);
     if (result != 0) {
         LOG_ERR("mtmd_helper_eval failed with status %d", result);

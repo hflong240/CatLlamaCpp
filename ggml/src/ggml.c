@@ -3290,6 +3290,17 @@ void ggml_mul_mat_set_prec(
     ggml_set_op_params_i32(a, 0, prec_i32);
 }
 
+void ggml_mul_mat_set_prec_src1(struct ggml_tensor * a, enum ggml_prec prec) {
+    GGML_ASSERT(a->op == GGML_OP_MUL_MAT || a->op == GGML_OP_MUL_MAT_ID);
+    GGML_ASSERT(prec == GGML_PREC_DEFAULT || prec == GGML_PREC_Q8 || prec == GGML_PREC_Q4);
+    ggml_set_op_params_i32(a, 2, (int32_t) prec);
+}
+
+enum ggml_prec ggml_mul_mat_get_prec_src1(const struct ggml_tensor * a) {
+    GGML_ASSERT(a->op == GGML_OP_MUL_MAT || a->op == GGML_OP_MUL_MAT_ID);
+    return (enum ggml_prec) ggml_get_op_params_i32(a, 2);
+}
+
 void ggml_mul_mat_set_hint(
         struct ggml_tensor * a,
         enum ggml_op_hint    hint) {

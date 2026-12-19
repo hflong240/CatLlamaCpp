@@ -436,6 +436,8 @@ extern "C" {
     enum ggml_prec {
         GGML_PREC_DEFAULT =  0, // stored as ggml_tensor.op_params, 0 by default
         GGML_PREC_F32     = 10,
+        GGML_PREC_Q8      = 30,
+        GGML_PREC_Q4      = 40,
     };
 
     // op hint
@@ -1431,6 +1433,10 @@ extern "C" {
     GGML_API void ggml_mul_mat_set_prec(
             struct ggml_tensor * a,
             enum ggml_prec       prec);
+
+    // Activation precision for MUL_MAT and MUL_MAT_ID, independent of accumulation precision.
+    GGML_API void ggml_mul_mat_set_prec_src1(struct ggml_tensor * a, enum ggml_prec prec);
+    GGML_API enum ggml_prec ggml_mul_mat_get_prec_src1(const struct ggml_tensor * a);
 
     // change the hint of a matrix multiplication
     GGML_API void ggml_mul_mat_set_hint(

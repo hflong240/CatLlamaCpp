@@ -1084,6 +1084,18 @@ static void test_tests(testing & t) {
         "yes"
     );
 
+    test_template(t, "is sameas with a bare argument",
+        "{% if x is sameas false and missing is not sameas false %}ok{% endif %}",
+        {{"x", false}},
+        "ok"
+    );
+
+    test_template(t, "unique tool names",
+        "{{ names | unique(case_sensitive=true) | sort(case_sensitive=true) | join(',') }}",
+        {{"names", {"b", "a", "a", "B"}}},
+        "B,a,b"
+    );
+
     test_template(t, "is sameas",
         "{{ 'yes' if x is sameas(false) }}",
         {{"x", false}},

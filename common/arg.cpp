@@ -638,7 +638,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         }
     }
 
-    // a local dflash draft model is a DSpark sidecar: select the implementation automatically
+    // Both DSpark and DFlash2 use the dflash architecture.
     if (params.speculative.types.size() == 1 && params.speculative.types[0] == COMMON_SPECULATIVE_TYPE_NONE &&
             !params.speculative.draft.mparams.path.empty()) {
         gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
@@ -646,7 +646,9 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         if (gctx) {
             const int kid = gguf_find_key(gctx, "general.architecture");
             if (kid >= 0 && strcmp(gguf_get_val_str(gctx, kid), "dflash") == 0) {
-                params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK };
+                params.speculative.types = { gguf_find_tensor(gctx, "selector_hidden.weight") >= 0
+                    ? COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2
+                    : COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK };
             }
             gguf_free(gctx);
         }

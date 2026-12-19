@@ -3,6 +3,8 @@
 #include "llama.h"
 #include "common.h"
 
+#include <random>
+
 struct common_speculative;
 
 // comma separated list the provided types
@@ -75,6 +77,12 @@ struct common_speculative_draft_params {
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
+
+// Walk a decoded DFlash2 selector lattice. Without a random generator the path is greedy.
+void common_dflash2_select(llama_context * ctx, int32_t n_block_tokens, float p_min,
+                           common_speculative_draft_params & dp, std::mt19937 * rng = nullptr);
+
+bool common_speculative_has_dflash2(const common_speculative * spec);
 
 // optionally call once at the beginning of a new generation
 void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt);

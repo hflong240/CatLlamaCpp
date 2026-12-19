@@ -4103,6 +4103,28 @@ struct test_mul_mat : public test_case {
     }
 };
 
+struct test_mul_mat_q8_src1 : public test_mul_mat {
+    test_mul_mat_q8_src1(ggml_type type, int64_t m, int64_t n, int64_t k)
+        : test_mul_mat(type, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}) {}
+
+    std::string vars() override {
+        return test_mul_mat::vars() + ",prec_src1=q8";
+    }
+
+    double max_nmse_err(ggml_backend_t backend) override {
+        const char * prec = getenv("GGML_CUDA_MMQ_PREC");
+        return prec && (strcmp(prec, "q4") == 0 || strcmp(prec, "Q4") == 0)
+            ? test_mul_mat::max_nmse_err(backend) : test_mul_mat::max_nmse_err();
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_mul_mat::build_graph(ctx);
+        ggml_mul_mat_set_prec_src1(out, GGML_PREC_Q8);
+        GGML_ASSERT(ggml_mul_mat_get_prec_src1(out) == GGML_PREC_Q8);
+        return out;
+    }
+};
+
 // GGML_HINT_SRC0_IS_HADAMARD
 struct test_mul_mat_hadamard : public test_mul_mat {
     test_mul_mat_hadamard(ggml_type type_a = GGML_TYPE_F32, ggml_type type_b = GGML_TYPE_F32,
@@ -8239,6 +8261,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    for (int n : {128, 512, 1024, 2048, 4096, 6656, 16384, 16388}) {
+        test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {n, 16, 1, 1}, false, 1e-5f));
+        test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, {n, 16, 1, 1}, 1e-5f, false));
+    }
+
     // in-place tests
     test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {64, 5, 4, 3}, false, 1e-6f, true));
 
@@ -8346,6 +8373,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192, 1, 5120, {128, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192, 512, 5120, {128, 1}, {1, 1}));
 #endif
+
+    // Cover short verification batches, the tall tile and the regular MMQ fallback.
+    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_NVFP4, GGML_TYPE_MXFP4}) {
+        for (int n : {3, 4, 7, 8, 9, 12, 16, 17, 24, 25, 64}) {
+            test_cases.emplace_back(new test_mul_mat_q8_src1(type, 97, n, 6656));
+        }
+        test_cases.emplace_back(new test_mul_mat_q8_src1(type, 6144, 16, 2048));
+        test_cases.emplace_back(new test_mul_mat_q8_src1(type, 128, 16, 2304));
+    }
 
     for (ggml_type type_a : all_types) {
         for (int i = 1; i < 10; ++i) {

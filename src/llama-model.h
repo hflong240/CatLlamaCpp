@@ -553,6 +553,11 @@ struct llama_layer {
     // gemma4 layer output scale, reused for talkie embedding skip scale
     struct ggml_tensor * out_scale = nullptr;
 
+    struct ggml_tensor * dflash_attn_conv_base = nullptr;
+    struct ggml_tensor * dflash_attn_conv_proj = nullptr;
+    struct ggml_tensor * dflash_ffn_conv_base  = nullptr;
+    struct ggml_tensor * dflash_ffn_conv_proj  = nullptr;
+
     // dflash / dspark draft context K/V
     struct ggml_tensor * dflash_ctx_mix          = nullptr;
     struct ggml_tensor * dflash_ctx_norm         = nullptr;
@@ -642,6 +647,9 @@ struct llama_model {
     // dflash / dspark draft
     struct ggml_tensor * fc                  = nullptr;
     struct ggml_tensor * fc_s                = nullptr;
+    struct ggml_tensor * dflash_selector_prev   = nullptr;
+    struct ggml_tensor * dflash_selector_next   = nullptr;
+    struct ggml_tensor * dflash_selector_hidden = nullptr;
     struct ggml_tensor * dspark_markov_w1    = nullptr;
     struct ggml_tensor * dspark_markov_w2    = nullptr;
     struct ggml_tensor * dspark_markov_w2_s  = nullptr;
@@ -698,6 +706,7 @@ struct llama_model {
     std::vector<llama_device> devices;
 
     // for quantize-stats only
+    std::unordered_set<const ggml_tensor *> weights_require_q8;
     std::vector<std::pair<std::string, struct ggml_tensor *>> tensors_by_name;
 
     // for keeping track of associated LoRA adapters

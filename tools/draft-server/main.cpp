@@ -55,6 +55,7 @@ struct draft_server {
     int32_t block_size   = 0;
     int32_t n_swa        = 0;
     llama_token mask_token_id = 0;
+    int32_t selector_top_k = 0;
     bool sample_from_anchor = true;
     bool has_conf = false;
     bool has_markov_context = false;
@@ -118,8 +119,13 @@ struct draft_server {
                 has_markov_context = std::strcmp(buf, "true") == 0;
             }
 
+            selector_top_k = llama_model_dflash_selector_top_k(model);
+            if (selector_top_k > 0) {
+                sample_from_anchor = false;
+            }
+
             // the markov context keeps f_rnn on every injected row, so do not mask the nextn output
-            llama_set_embeddings_nextn(ctx, true, !has_markov_context);
+            llama_set_embeddings_nextn(ctx, true, !has_markov_context && !selector_top_k);
             llama_set_causal_attn(ctx, false); // block diffusion attends within the block
             if (has_markov_context) {
                 // the block decode carries one state row per token in the batch embedding channel
@@ -197,6 +203,7 @@ struct draft_server {
                 {"n_embd_inp_enc",     feat_dim},
                 {"n_swa",              n_swa},
                 {"mask_token_id",      mask_token_id},
+                {"selector_top_k",     selector_top_k},
                 {"sample_from_anchor", sample_from_anchor},
                 {"has_confidence",     has_conf},
             };
@@ -526,6 +533,9 @@ struct draft_server {
         const int32_t n_pred  = req.value("want_all", false) ? std::max(n_draft, sample_from_anchor ? block_size : block_size - 1) : n_draft;
         // block layout: [anchor, mask...]; anchor-first DSpark yields block_size drafts
         const int32_t n_block = n_pred + (sample_from_anchor ? 0 : 1);
+        if (n_block > n_ubatch || n_block > n_batch) {
+            return make_error("draft exceeds the batch size");
+        }
         if (block_pos + n_block >= n_ctx_seq) {
             return make_error("draft exceeds the context size");
         }
@@ -545,7 +555,7 @@ struct draft_server {
         }
 
         for (int32_t i = 0; i < n_block; ++i) {
-            common_batch_add(batch, i == 0 ? id_last : mask_token_id, block_pos + i, { seq_id }, true);
+            common_batch_add(batch, i == 0 ? id_last : mask_token_id, block_pos + i, { seq_id }, !selector_top_k);
         }
 
         const auto t_dec0 = std::chrono::steady_clock::now();
@@ -565,7 +575,14 @@ struct draft_server {
         out.reserve(n_draft);
         out_all.reserve(n_pred);
 
-        for (int32_t i = 0; i < n_pred; ++i) {
+        if (selector_top_k) {
+            common_speculative_draft_params dp = {};
+            dp.result = &out_all;
+            common_dflash2_select(ctx, n_block, p_min, dp);
+            out.assign(out_all.begin(), out_all.begin() + std::min((size_t) n_draft, out_all.size()));
+        }
+
+        for (int32_t i = 0; !selector_top_k && i < n_pred; ++i) {
             const int32_t row = i + (sample_from_anchor ? 0 : 1);
             const float * logits = llama_get_logits_ith(ctx, row);
             if (logits == nullptr) {
@@ -866,8 +883,8 @@ int main(int argc, char ** argv) {
             __func__, info.n_vocab, info.vocab_type, common_speculative_hash_to_hex(info.token_hash).c_str());
 
     if (srv.is_dspark) {
-        LOG_INF("%s: dspark sidecar (block_size = %d, n_swa = %d, target_layers = %zu), waiting for the target weights\n",
-                __func__, srv.block_size, srv.n_swa, srv.target_layers.size());
+        LOG_INF("%s: %s sidecar (block_size = %d, n_swa = %d, target_layers = %zu), waiting for the target weights\n",
+                __func__, srv.selector_top_k ? "dflash2" : "dspark", srv.block_size, srv.n_swa, srv.target_layers.size());
     }
 
     if (!svr.listen(params.hostname, params.port)) {

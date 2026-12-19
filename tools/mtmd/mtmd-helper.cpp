@@ -248,6 +248,21 @@ int32_t mtmd_helper_decode_image_chunk(
         llama_seq_id seq_id,
         int32_t n_batch,
         llama_pos * new_n_past) {
+    return mtmd_helper_decode_image_chunk_with_callback(ctx, lctx, chunk, encoded_embd, n_past, seq_id,
+            n_batch, new_n_past, nullptr, nullptr);
+}
+
+int32_t mtmd_helper_decode_image_chunk_with_callback(
+        mtmd_context * ctx,
+        struct llama_context * lctx,
+        const mtmd_input_chunk * chunk,
+        float * encoded_embd,
+        llama_pos n_past,
+        llama_seq_id seq_id,
+        int32_t n_batch,
+        llama_pos * new_n_past,
+        mtmd_helper_post_decode_callback callback,
+        void * user_data) {
     GGML_ASSERT(n_batch > 0);
     auto chunk_type = mtmd_input_chunk_get_type(chunk);
     const char * name = chunk_type == MTMD_INPUT_CHUNK_TYPE_IMAGE ? "image" : "audio";
@@ -303,6 +318,13 @@ int32_t mtmd_helper_decode_image_chunk(
         if (ret != 0) {
             LOG_ERR("failed to decode %s\n", name);
             llama_set_causal_attn(lctx, true); // restore causal attn
+            return ret;
+        }
+
+        if (callback && (ret = callback(&batch_embd_view, user_data)) != 0) {
+            if (use_non_causal) {
+                llama_set_causal_attn(lctx, true);
+            }
             return ret;
         }
 
