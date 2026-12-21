@@ -19,11 +19,15 @@ static constexpr uint32_t DSV4_CSA_RATIO = 4;
 static constexpr uint32_t DSV4_HCA_RATIO = 128;
 
 static constexpr uint32_t DSV4_STATE_MAGIC         = 0x34565344; // DSV4
-static constexpr uint32_t DSV4_STATE_VERSION       = 1;
 static constexpr uint32_t DSV4_STATE_MODE_FULL     = 0;
 static constexpr uint32_t DSV4_STATE_MODE_PARTIAL  = 1;
 static constexpr uint32_t DSV4_K_CACHE_STATE_VER   = 2;
 static constexpr uint32_t DSV4_COMP_STATE_VER      = 1;
+
+static uint32_t dsv4_state_version(const llama_hparams & hp) {
+    // Version 1 omitted the token IDs needed by 1-D Engram models.
+    return hp.ple_n_heads > 0 && hp.n_pos_per_embd() == 1 ? 2 : 1;
+}
 
 static uint32_t dsv4_comp_size(uint32_t kv_size, uint32_t ratio) {
     return std::max<uint32_t>(1, (kv_size + ratio - 1)/ratio);
@@ -1571,7 +1575,7 @@ void llama_kv_cache_dsv4::state_write(llama_io_write_i & io, llama_seq_id seq_id
     const bool partial_only = flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
 
     const uint32_t magic   = DSV4_STATE_MAGIC;
-    const uint32_t version = DSV4_STATE_VERSION;
+    const uint32_t version = dsv4_state_version(hparams_raw);
     const uint32_t mode    = partial_only ? DSV4_STATE_MODE_PARTIAL : DSV4_STATE_MODE_FULL;
 
     io.write(&magic,   sizeof(magic));
@@ -1612,7 +1616,7 @@ void llama_kv_cache_dsv4::state_read(llama_io_read_i & io, llama_seq_id seq_id, 
     if (magic != DSV4_STATE_MAGIC) {
         throw std::runtime_error("DSV4 state magic mismatch");
     }
-    if (version != DSV4_STATE_VERSION) {
+    if (version != dsv4_state_version(hparams_raw)) {
         throw std::runtime_error("DSV4 state version mismatch");
     }
 

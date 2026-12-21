@@ -116,6 +116,14 @@ function(llama_build_and_test source)
     set_property(TEST ${TEST_TARGET} PROPERTY LABELS ${LLAMA_TEST_LABEL})
 endfunction()
 
+llama_build(test-moe-io.cpp)
+llama_test(test-moe-io)
+if (GGML_CUDA)
+    llama_build(test-moe-sweep.cpp)
+    llama_test(test-moe-sweep)
+    set_tests_properties(test-moe-sweep PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
 # build test-tokenizer-0 target once and add many tests
 llama_build(test-tokenizer-0.cpp)
 

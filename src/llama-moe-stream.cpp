@@ -1,4 +1,5 @@
 #include "llama-moe-stream.h"
+#include "llama-moe-io.h"
 
 #include <algorithm>
 #include <atomic>
@@ -35,46 +36,16 @@
 #  include <unistd.h>
 #endif
 
-#ifdef _WIN32
-#  define llama_moe_fseek64 _fseeki64
-#else
-#  define llama_moe_fseek64 fseeko
-#endif
-
-// Positioned read of `bytes` at absolute `off` from a FILE* into `dst`. Uses each thread's OWN handle
-// (no shared file position), so several io threads can read the same model file concurrently. A plain
-// fseek+fread on a private handle is thread-safe because the position lives in that FILE*, not shared.
-static inline bool llama_moe_pread(FILE * fp, uint64_t off, void * dst, size_t bytes) {
-    if (!fp) { return false; }
-    if (llama_moe_fseek64(fp, (int64_t) off, SEEK_SET) != 0) { return false; }
-    return fread(dst, 1, bytes, fp) == bytes;
-}
-
-// Private positioned-read handle for an io thread, cached for the process lifetime. The shared
-// projection handle cannot be used by several threads (one seek position), and opening a private one
-// per call cost 120-360 fopen/fclose per decode token on Windows. The path string lives in the
-// projection store, so its c_str() pointer is a stable key.
 static const bool g_moe_file_cache = []() {
     const char * e = getenv("LLAMA_MOE_FILE_CACHE");
     return !e || atoi(e) != 0;
 }();
 
-static FILE * llama_moe_thread_file(const std::string & path) {
-    thread_local std::unordered_map<const char *, FILE *> cache;
-    if (!g_moe_file_cache) {
-        return fopen(path.c_str(), "rb");
-    }
-    const char * key = path.c_str();
-    auto it = cache.find(key);
-    if (it != cache.end()) {
-        return it->second;
-    }
-    FILE * f = fopen(path.c_str(), "rb");
-    if (f) {
-        cache.emplace(key, f);
-    }
-    return f;
-}
+// The compute dispatcher holds g_moe_layer_mutex. The loader and the layer-ahead
+// stage can submit work outside that lock, so each has its own set of workers.
+static llama_moe_io::pool g_moe_compute_io(g_moe_file_cache);
+static llama_moe_io::pool g_moe_loader_io(g_moe_file_cache);
+static llama_moe_io::pool g_moe_stage_io(g_moe_file_cache);
 
 // The Windows CRT caps the number of concurrently open FILE streams at 512 by default. Each layer cache
 // keeps TWO private handles per projection - one for the compute thread and one for the background
@@ -624,13 +595,7 @@ static int llama_moe_clamp_capacity(int capacity, int n_expert, int n_used) {
 }
 
 bool llama_moe_file_source::read(void * dst, uint64_t offset, uint64_t bytes) {
-    if (!fp) {
-        return false;
-    }
-    if (llama_moe_fseek64(fp, (int64_t) offset, SEEK_SET) != 0) {
-        return false;
-    }
-    return fread(dst, 1, (size_t) bytes, fp) == (size_t) bytes;
+    return llama_moe_io::read_shared(fp, offset, dst, (size_t) bytes);
 }
 
 bool llama_moe_mmap_source::read(void * dst, uint64_t offset, uint64_t bytes) {
@@ -1758,6 +1723,17 @@ struct llama_moe_layer_cache {
 };
 
 static std::mutex g_moe_layer_mutex;
+static std::condition_variable g_moe_slot_ready;
+
+// A full sweep group can need every slot. Let the loader publish before
+// advancing the pin generation instead of silently dropping an expert.
+static void moe_wait_for_slots(std::unique_lock<std::mutex> & lock, const llama_moe_layer_cache * c,
+                               const llama_moe_layer_cache * other = nullptr) {
+    const auto ready = [](const llama_moe_layer_cache * cache) {
+        return std::find(cache->slot_loading.begin(), cache->slot_loading.end(), 1) == cache->slot_loading.end();
+    };
+    g_moe_slot_ready.wait(lock, [&] { return ready(c) && (!other || ready(other)); });
+}
 static std::unordered_map<const ggml_tensor *, llama_moe_layer_cache *> g_moe_layer_caches;
 
 // Set while the one-shot LLAMA_MOE_PREFILL is running (holds g_moe_layer_mutex the whole time). The
@@ -1991,10 +1967,7 @@ static bool llama_moe_read_expert(const llama_moe_layer_cache * c, size_t pi, in
         }
     }
     if (pr.fp) {
-        if (llama_moe_fseek64(pr.fp, (int64_t) (pr.foff0 + (uint64_t) e * pr.stride), SEEK_SET) != 0) {
-            return false;
-        }
-        return fread(dst, 1, (size_t) pr.stride, pr.fp) == (size_t) pr.stride;
+        return llama_moe_io::read_shared(pr.fp, pr.foff0 + (uint64_t) e * pr.stride, dst, (size_t) pr.stride);
     }
     if (!pr.src->data) {
         return false; // low-tier descriptor without a file handle: unreadable, treat as a miss
@@ -2070,7 +2043,7 @@ static void moe_layer_claim_slot(llama_moe_layer_cache * c, int slot) {
 }
 
 // Byte copies only - safe to call with the mutex RELEASED once claim() has unmapped the slot.
-static void moe_layer_write_slot(llama_moe_layer_cache * c, int e, int slot, std::vector<char> & ldbuf,
+static bool moe_layer_write_slot(llama_moe_layer_cache * c, int e, int slot, std::vector<char> & ldbuf,
                                  const char * const * staged) {
     for (size_t pi = 0; pi < c->proj.size(); ++pi) {
         if (staged && staged[pi]) {
@@ -2084,23 +2057,30 @@ static void moe_layer_write_slot(llama_moe_layer_cache * c, int e, int slot, std
                                     (size_t) slot * c->proj[pi].stride, (size_t) c->proj[pi].stride);
         } else {
             ldbuf.resize((size_t) c->proj[pi].stride);
-            if (llama_moe_read_expert(c, pi, e, ldbuf.data())) {
-                ggml_backend_tensor_set(c->proj[pi].dev, ldbuf.data(),
-                                        (size_t) slot * c->proj[pi].stride, (size_t) c->proj[pi].stride);
+            if (!llama_moe_read_expert(c, pi, e, ldbuf.data())) {
+                return false;
             }
+            ggml_backend_tensor_set(c->proj[pi].dev, ldbuf.data(),
+                                    (size_t) slot * c->proj[pi].stride, (size_t) c->proj[pi].stride);
         }
     }
+    return true;
 }
 
 // Publish under the lock: the slot becomes routable only now, after its bytes are in place.
-static void moe_layer_publish_slot(llama_moe_layer_cache * c, int e, int slot) {
+static bool moe_layer_publish_slot(llama_moe_layer_cache * c, int e, int slot) {
+    c->slot_loading[(size_t) slot] = 0;
+    g_moe_slot_ready.notify_all();
+    // A synchronous load may have won while the loader released the mutex.
+    // Leave the claimed slot empty: two copies would break the inverse map on eviction.
+    if (c->expert_slot[(size_t) e] >= 0) { return false; }
     c->slot_expert[(size_t) slot] = e;
     c->expert_slot[(size_t) e]    = slot;
     c->slot_age[(size_t) slot]    = ++c->tick;
     ggml_backend_tensor_set(c->slot_table, &slot, (size_t) e * sizeof(int32_t), sizeof(int32_t));
     moe_stale_on_load(c, e, slot);
     c->last_settled_slot = slot;
-    c->slot_loading[(size_t) slot] = 0;
+    return true;
 }
 
 static void moe_layer_load_into_slot(llama_moe_layer_cache * c, int e, int slot, std::vector<char> & ldbuf,
@@ -2127,10 +2107,11 @@ static void moe_layer_load_into_slot(llama_moe_layer_cache * c, int e, int slot,
                                     (size_t) slot * c->proj[pi].stride, (size_t) c->proj[pi].stride);
         } else {
             ldbuf.resize((size_t) c->proj[pi].stride);
-            if (llama_moe_read_expert(c, pi, e, ldbuf.data())) {
-                ggml_backend_tensor_set(c->proj[pi].dev, ldbuf.data(),
-                                        (size_t) slot * c->proj[pi].stride, (size_t) c->proj[pi].stride);
+            if (!llama_moe_read_expert(c, pi, e, ldbuf.data())) {
+                GGML_ABORT("MoE: cannot read layer %d expert %d projection %zu", c->il, e, pi);
             }
+            ggml_backend_tensor_set(c->proj[pi].dev, ldbuf.data(),
+                                    (size_t) slot * c->proj[pi].stride, (size_t) c->proj[pi].stride);
         }
     }
     c->slot_expert[(size_t) slot] = e;
@@ -2548,8 +2529,8 @@ static int llama_moe_loader_fill_ram(std::vector<char> & scratch) {
                     if (pr.fp_ld) {
                         // use the loader's PRIVATE file handle - never the compute-thread pr.fp - so this
                         // unlocked seek+read cannot race the compute callback's read on a shared position
-                        if (llama_moe_fseek64(pr.fp_ld, (int64_t) (pr.foff0 + (uint64_t) target_e * pr.stride), SEEK_SET) != 0 ||
-                            fread(ramdst, 1, (size_t) pr.stride, pr.fp_ld) != (size_t) pr.stride) {
+                        if (!llama_moe_io::read_at(pr.fp_ld, pr.foff0 + (uint64_t) target_e * pr.stride,
+                                                   ramdst, (size_t) pr.stride)) {
                             ok = false; break;
                         }
                     } else {
@@ -2640,46 +2621,35 @@ static void llama_moe_prefill_ram_pools(void) {
             pick.push_back(idx[(size_t) ((off + i) % ne)]);
         }
 
-        // assign RAM slots 0..rc-1 to the picked experts, publish the maps (no decode running yet)
-        for (int s = 0; s < (int) pick.size(); ++s) {
-            c->ram_expert[(size_t) s] = pick[(size_t) s];
-            c->ram_score[(size_t) s]  = ((int) c->expert_score.size() == ne) ? c->expert_score[(size_t) pick[(size_t) s]] : 0.0f;
-            c->ram_slot[(size_t) pick[(size_t) s]] = s;
-        }
-
-        // multi-threaded positioned reads: each thread opens its OWN handle per projection and reads a
-        // contiguous slice of the picked experts into their RAM slots. No lock, no shared file position.
-        const int np = (int) c->proj.size();
-        auto range = [&](int lo, int hi) {
-            std::vector<FILE *> fp((size_t) np, nullptr);
-            for (int pi = 0; pi < np; ++pi) {
-                if (!c->proj[(size_t) pi].fpath.empty()) { fp[(size_t) pi] = fopen(c->proj[(size_t) pi].fpath.c_str(), "rb"); }
-            }
+        // Publish only complete slots. A failed optional warm read is a cache miss.
+        const int nl = (int) pick.size();
+        if (nl == 0) { continue; }
+        const int nt = std::min(n_threads, nl);
+        std::vector<char> valid((size_t) nl, 0);
+        g_moe_compute_io.run(nt, [&](int tid, llama_moe_io::reader & files) {
+            const int lo = (int) ((int64_t) tid * nl / nt);
+            const int hi = (int) ((int64_t) (tid + 1) * nl / nt);
             for (int s = lo; s < hi; ++s) {
                 const int e = pick[(size_t) s];
-                for (int pi = 0; pi < np; ++pi) {
-                    llama_moe_proj_store & pr = c->proj[(size_t) pi];
-                    if (!pr.ram || !fp[(size_t) pi]) { continue; }
-                    char * dst = (char *) pr.ram + (size_t) s * pr.stride;
-                    llama_moe_pread(fp[(size_t) pi], pr.foff0 + (uint64_t) e * pr.stride, dst, pr.stride);
+                bool ok = true;
+                for (const auto & pr : c->proj) {
+                    if (!pr.ram || !files.read(pr.fpath, pr.fp, pr.foff0 + (uint64_t) e * pr.stride,
+                                               (char *) pr.ram + (size_t) s * pr.stride, pr.stride)) {
+                        ok = false;
+                        break;
+                    }
                 }
+                valid[(size_t) s] = ok;
             }
-            for (FILE * f : fp) { if (f) { fclose(f); } }
-        };
-        const int nl = (int) pick.size();
-        int nt = n_threads; if (nt > nl) { nt = nl; }
-        if (nt <= 1) {
-            range(0, nl);
-        } else {
-            std::vector<std::thread> pool;
-            for (int t = 0; t < nt; ++t) {
-                const int lo = (int) ((long long) t * nl / nt);
-                const int hi = (int) ((long long) (t + 1) * nl / nt);
-                if (lo < hi) { pool.emplace_back(range, lo, hi); }
-            }
-            for (auto & th : pool) { th.join(); }
+        });
+        for (int s = 0; s < nl; ++s) {
+            if (!valid[(size_t) s]) { continue; }
+            const int e = pick[(size_t) s];
+            c->ram_expert[(size_t) s] = e;
+            c->ram_score[(size_t) s]  = (int) c->expert_score.size() == ne ? c->expert_score[(size_t) e] : 0.0f;
+            c->ram_slot[(size_t) e]   = s;
+            for (const auto & pr : c->proj) { total_bytes += pr.stride; }
         }
-        for (int pi = 0; pi < np; ++pi) { total_bytes += (uint64_t) pick.size() * c->proj[(size_t) pi].stride; }
         filled_caches++;
     }
 
@@ -2913,7 +2883,7 @@ static void moe_drain_prefetch(std::vector<char> & ldbuf) {
         {
             std::lock_guard<std::mutex> lock(g_moe_layer_mutex);
             for (size_t i = 0; i < load_e.size(); ++i) {
-                moe_layer_publish_slot(c, load_e[i], load_slot[i]);
+                if (!moe_layer_publish_slot(c, load_e[i], load_slot[i])) { continue; }
                 // Pin for the rest of the current generation: without this the loader's own promotion of
                 // the PREVIOUS token's selection recycles the slot before the FFN reads it. The generation
                 // is bumped by this layer's next callback, which then pins its own hits.
@@ -3053,11 +3023,8 @@ static void llama_moe_loader_main() {
                     llama_moe_proj_store & pr = c->proj[pi];
                     std::vector<char> & buf = ldstage[k * n_proj + pi];
                     buf.resize((size_t) pr.stride);
-                    if (pr.fp_ld && llama_moe_fseek64(pr.fp_ld, (int64_t) (pr.foff0 + (uint64_t) e * pr.stride), SEEK_SET) == 0) {
-                        if (fread(buf.data(), 1, (size_t) pr.stride, pr.fp_ld) != (size_t) pr.stride) {
-                            miss_disk[k] = 0; // read failed: fall back to inline read under the lock
-                        }
-                    } else {
+                    if (!llama_moe_io::read_at(pr.fp_ld, pr.foff0 + (uint64_t) e * pr.stride,
+                                               buf.data(), (size_t) pr.stride)) {
                         miss_disk[k] = 0;
                     }
                 }
@@ -3126,9 +3093,15 @@ static void llama_moe_loader_main() {
                     // claim under the lock, copy the bytes with it RELEASED, publish under it again
                     moe_layer_claim_slot(c, slot);
                     lock.unlock();
-                    moe_layer_write_slot(c, e, slot, ldbuf, staged_ptr);
+                    const bool loaded = moe_layer_write_slot(c, e, slot, ldbuf, staged_ptr);
                     lock.lock();
-                    moe_layer_publish_slot(c, e, slot);
+                    if (!loaded) {
+                        // A background promotion is optional. Leave the slot unassigned.
+                        c->slot_loading[(size_t) slot] = 0;
+                        g_moe_slot_ready.notify_all();
+                        continue;
+                    }
+                    if (!moe_layer_publish_slot(c, e, slot)) { continue; }
                     pass_promoted++;
                     // Instrumentation gap this closes: g_diag_ldr_cnt (the "N expert-proj" in the wall
                     // line) is bumped only inside llama_moe_layer_parallel_load under `from_loader`, and
@@ -3594,12 +3567,12 @@ llama_moe_layer_cache * llama_moe_layer_cache_get(ggml_backend_sched_t sched,
             std::string open_path;
             for (int i = 0; i < n_proj && ok; ++i) {
                 const llama_moe_expert_file & ef = *llama_moe_expert_file_find(exps_list[i]);
-                FILE * fp = fopen(ef.path.c_str(), "rb");
+                FILE * fp = ggml_fopen(ef.path.c_str(), "rb");
                 if (!fp) { ok = false; open_errno = errno; open_path = ef.path; break; }
                 // separate handle for the background loader's fill_ram (it reads outside the mutex,
                 // so it must not share a file position with the compute-thread fp). Optional: if the
                 // second open fails, fill_ram simply won't run for this layer (no correctness issue).
-                FILE * fp_ld = fopen(ef.path.c_str(), "rb");
+                FILE * fp_ld = ggml_fopen(ef.path.c_str(), "rb");
                 c->proj[(size_t) i].fp     = fp;
                 c->proj[(size_t) i].fp_ld  = fp_ld;
                 c->proj[(size_t) i].foff0  = ef.offset0;
@@ -3609,7 +3582,7 @@ llama_moe_layer_cache * llama_moe_layer_cache_get(ggml_backend_sched_t sched,
                 static bool logged = false;
                 if (!logged) { logged = true;
                     LLAMA_LOG_INFO("MoE stream: no-mmap takeover active - experts read from the model file "
-                                   "by offset, bypassing the OS page cache.\n");
+                                   "by offset using private file streams.\n");
                 }
             } else {
                 for (int i = 0; i < n_proj; ++i) {
@@ -3758,9 +3731,10 @@ llama_moe_layer_cache * llama_moe_layer_cache_get(ggml_backend_sched_t sched,
                     ggml_backend_tensor_set(c->proj[pi].dev, sp, (size_t) s * c->proj[pi].stride, (size_t) c->proj[pi].stride);
                 } else {
                     prewarm.resize((size_t) c->proj[pi].stride);
-                    if (llama_moe_read_expert(c, pi, s, prewarm.data())) {
-                        ggml_backend_tensor_set(c->proj[pi].dev, prewarm.data(), (size_t) s * c->proj[pi].stride, (size_t) c->proj[pi].stride);
+                    if (!llama_moe_read_expert(c, pi, s, prewarm.data())) {
+                        GGML_ABORT("MoE: cannot prewarm layer %d expert %d projection %zu", c->il, s, pi);
                     }
+                    ggml_backend_tensor_set(c->proj[pi].dev, prewarm.data(), (size_t) s * c->proj[pi].stride, (size_t) c->proj[pi].stride);
                 }
             }
             c->slot_expert[(size_t) s] = s;
@@ -4096,17 +4070,13 @@ static void llama_moe_layer_parallel_load(llama_moe_layer_cache *   c,
     // their source pool can move underneath an in-flight copy.
     const bool submit_direct_now = h2d_overlap && allow_pinned;
 
-    auto load_range = [&](size_t lo, size_t hi, int tid) {
+    auto load_range = [&](int tid, llama_moe_io::reader & files) {
+        const size_t lo = (size_t) tid * nu / n_threads;
+        const size_t hi = (size_t) (tid + 1) * nu / n_threads;
         std::vector<char> scratch;                 // pageable fallback when no pinned arena
         std::vector<pending_h2d> local;            // this thread's landed H2Ds (async mode)
-        std::vector<FILE *> tfp;                   // this thread's private no-mmap handles (per proj)
-        std::vector<int>    ring_pos;              // per-proj next staging slot (pinned arena only)
-        const bool par_read = fast && any_fp;      // this thread does its own file reads
-        if (par_read) {
-            // opened lazily below: a unit-split thread usually touches ONE projection, so eagerly opening
-            // all of them cost n_proj fopen per thread per call for handles that were never used.
-            tfp.resize(c->proj.size(), nullptr);
-        }
+        std::vector<int> ring_pos; // per-projection next staging slot
+        const bool par_read = fast && any_fp;
         if (use_pinned) {
             ring_pos.assign(c->proj.size(), 0);
         }
@@ -4153,44 +4123,36 @@ static void llama_moe_layer_parallel_load(llama_moe_layer_cache *   c,
                     scratch.resize(stride);
                     stg = scratch.data();
                 }
-                if (par_read && !tfp[pi] && !pr.fpath.empty()) {
-                    tfp[pi] = llama_moe_thread_file(pr.fpath); // first unit of this projection on this thread
-                }
-                bool ok;
                 const int64_t t_rd0 = diag ? ggml_time_us() : 0;
-                if (par_read && tfp[pi]) {
-                    ok = llama_moe_pread(tfp[pi], pr.foff0 + (uint64_t) e * stride, stg, stride);
-                } else {
-                    // single-thread / no private handle: use the shared read path (holds compute fp)
-                    ok = llama_moe_read_expert(c, pi, e, stg);
+                const bool ok = par_read && pr.fp
+                    ? files.read(pr.fpath, pr.fp, pr.foff0 + (uint64_t) e * stride, stg, stride)
+                    : llama_moe_read_expert(c, pi, e, stg);
+                if (!ok) {
+                    GGML_ABORT("MoE: cannot read layer %d expert %d projection %zu from %s",
+                               c->il, e, pi, pr.fpath.c_str());
                 }
                 if (diag) {
                     const uint64_t dt = (uint64_t) (ggml_time_us() - t_rd0);
-                    const uint64_t by = ok ? (uint64_t) stride : 0;
+                    const uint64_t by = (uint64_t) stride;
                     if (from_loader) { g_diag_ldr_read_ns += dt; g_diag_ldr_cnt += 1; g_diag_ldr_bytes  += by; }
                     else            { g_diag_read_ns     += dt; g_diag_read_bytes += by; }
                 }
-                if (ok) {
-                    // Submit the pinned copy as soon as its bytes land so the next read overlaps it.
-                    // The ring above guarantees the source slot is not overwritten while in flight. The
-                    // pageable fallback buffer is reused by the very next read, so it stays synchronous.
-                    const int64_t t_h0 = diag ? ggml_time_us() : 0;
-                    if (h2d_overlap && use_pinned) {
-                        ggml_backend_tensor_set_async(c->dev_backend, pr.dev, stg, (size_t) slot * stride, stride);
-                        staged_async.fetch_add(1, std::memory_order_relaxed);
-                    } else {
-                        ggml_backend_tensor_set(pr.dev, stg, (size_t) slot * stride, stride);
-                    }
-                    if (diag) {
-                        const uint64_t dt = (uint64_t) (ggml_time_us() - t_h0);
-                        if (from_loader) { g_diag_ldr_h2d_ns += dt; }
-                        else            { g_diag_h2d_ns     += dt; }
-                    }
+                // Submit the pinned copy as soon as its bytes land so the next read overlaps it.
+                // The ring above guarantees the source slot is not overwritten while in flight. The
+                // pageable fallback buffer is reused by the very next read, so it stays synchronous.
+                const int64_t t_h0 = diag ? ggml_time_us() : 0;
+                if (h2d_overlap && use_pinned) {
+                    ggml_backend_tensor_set_async(c->dev_backend, pr.dev, stg, (size_t) slot * stride, stride);
+                    staged_async.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    ggml_backend_tensor_set(pr.dev, stg, (size_t) slot * stride, stride);
+                }
+                if (diag) {
+                    const uint64_t dt = (uint64_t) (ggml_time_us() - t_h0);
+                    if (from_loader) { g_diag_ldr_h2d_ns += dt; }
+                    else            { g_diag_h2d_ns     += dt; }
                 }
             }
-        }
-        if (!g_moe_file_cache) {
-            for (FILE * f : tfp) { if (f) { fclose(f); } }
         }
         if (async_h2d && !local.empty()) {
             std::lock_guard<std::mutex> lk(pend_mu);
@@ -4199,31 +4161,8 @@ static void llama_moe_layer_parallel_load(llama_moe_layer_cache *   c,
     };
 
     const int64_t t_rp0 = diag ? ggml_time_us() : 0;
-    if (n_threads <= 1) {
-        load_range(0, nu, 0);
-    } else {
-        // spawn n_threads-1 and run the last range on the calling thread: one fewer std::thread per
-        // parallel_load call, which matters because decode calls this once per MoE layer per token.
-        std::vector<std::thread> pool;
-        pool.reserve((size_t) n_threads - 1);
-        for (int t = 0; t < n_threads - 1; ++t) {
-            const size_t lo = (size_t) ((long long) t       * (long long) nu / n_threads);
-            const size_t hi = (size_t) ((long long) (t + 1) * (long long) nu / n_threads);
-            if (lo < hi) {
-                pool.emplace_back(load_range, lo, hi, t);
-            }
-        }
-        {
-            const int    t  = n_threads - 1;
-            const size_t lo = (size_t) ((long long) t       * (long long) nu / n_threads);
-            const size_t hi = (size_t) ((long long) (t + 1) * (long long) nu / n_threads);
-            if (lo < hi) { load_range(lo, hi, t); }
-        }
-        for (auto & th : pool) {
-            th.join();
-        }
-    }
-    // WALL time of the read phase just completed (spawn + reads + staged H2D + join). Together with the
+    (from_loader ? g_moe_loader_io : g_moe_compute_io).run(n_threads, load_range);
+    // WALL time of the read phase just completed (dispatch + reads + staged H2D + wait). Together with the
     // H2D batch below this closes parallel_load, so the printed decomposition is a real sum.
     if (diag) {
         const uint64_t dt = (uint64_t) (ggml_time_us() - t_rp0);
@@ -4285,7 +4224,6 @@ struct llama_moe_stage_job {
     std::vector<char> ram_src;    // n_proj*n_expert: source is the RAM pool (not mmap)
     std::vector<int32_t> vram_slot; // n_expert: VRAM cache slot, or -1; preferred over RAM/disk
     std::vector<const char *> src; // n_proj*n_expert source pointers, null => read from file
-    std::vector<std::thread> threads;
     std::atomic<uint64_t> bytes{0};
     std::atomic<uint64_t> ram_experts{0};
     std::atomic<uint64_t> vram_experts{0};
@@ -4676,9 +4614,8 @@ ggml_tensor * llama_moe_layer_cache_stage_dev(llama_moe_layer_cache * c, const g
     return nullptr;
 }
 
-static void llama_moe_stage_worker(llama_moe_stage_job * job, int tid, int nt) {
+static void llama_moe_stage_worker(llama_moe_stage_job * job, int tid, int nt, llama_moe_io::reader & files) {
     llama_moe_layer_cache * c = job->c;
-    std::vector<FILE *> files((size_t) job->n_proj, nullptr);
     char * host = g_stage_host_base + (size_t) tid * g_stage_batch * g_stage_host_slot;
 
     struct pending_h2d { ggml_tensor * dst; size_t off; size_t bytes; int slot; };
@@ -4727,18 +4664,14 @@ static void llama_moe_stage_worker(llama_moe_stage_job * job, int tid, int nt) {
                 job->ram_experts.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
-            if (!files[(size_t) pi] && !pr.fpath.empty()) {
-                files[(size_t) pi] = fopen(pr.fpath.c_str(), "rb");
-            }
             const int slot = (int) (u - base);
             char * h = host + (size_t) slot * g_stage_host_slot;
             const int64_t t0 = ggml_time_us();
-            const bool ok = files[(size_t) pi] &&
-                            llama_moe_pread(files[(size_t) pi], pr.foff0 + (uint64_t) e * stride, h, stride);
+            const bool ok = files.read(pr.fpath, pr.fp, pr.foff0 + (uint64_t) e * stride, h, stride);
             job->read_ns.fetch_add((uint64_t) (ggml_time_us() - t0), std::memory_order_relaxed);
             if (!ok) {
-                memset(h, 0, stride);
                 job->failed.fetch_add(1, std::memory_order_relaxed);
+                continue;
             }
             pend.push_back({ dst, off, stride, slot });
             job->bytes.fetch_add(stride, std::memory_order_relaxed);
@@ -4754,7 +4687,6 @@ static void llama_moe_stage_worker(llama_moe_stage_job * job, int tid, int nt) {
             ggml_backend_synchronize(g_stage_backend);
         }
     }
-    for (FILE * f : files) { if (f) { fclose(f); } }
 }
 
 // Caller holds g_stage_mu.
@@ -4834,9 +4766,9 @@ static bool llama_moe_stage_start_locked(llama_moe_layer_cache * c,
     const int units = (int) job->experts.size() * job->n_proj;
     if (nt > units) { nt = units; }
     if (nt < 1) { nt = 1; }
-    for (int t = 0; t < nt; ++t) {
-        job->threads.emplace_back(llama_moe_stage_worker, job, t, nt);
-    }
+    g_moe_stage_io.start(nt, [job, nt](int tid, llama_moe_io::reader & files) {
+        llama_moe_stage_worker(job, tid, nt, files);
+    });
     g_stage_job = job;
     return true;
 }
@@ -4877,8 +4809,11 @@ static void llama_moe_stage_clear_overread(const llama_moe_stage_job * job) {
 
 static void llama_moe_stage_finish(llama_moe_stage_job * job) {
     if (!job) { return; }
-    for (auto & th : job->threads) { th.join(); }
+    g_moe_stage_io.wait();
     ggml_backend_synchronize(g_stage_backend);
+    if (job->failed.load() != 0) {
+        GGML_ABORT("MoE: failed to read staged experts for layer %d", job->c->il);
+    }
     {
         std::lock_guard<std::mutex> lk(g_moe_layer_mutex);
         if (job->c && !job->c->ram_pin.empty()) {
@@ -5362,10 +5297,11 @@ void llama_moe_stage_release(void) {
     if (g_stage_job) {
         llama_moe_stage_job * job = g_stage_job;
         g_stage_job = nullptr;
-        for (auto & th : job->threads) { th.join(); }
+        g_moe_stage_io.wait();
         if (g_stage_backend) { ggml_backend_synchronize(g_stage_backend); }
         delete job;
     }
+    g_moe_stage_io.shutdown();
     if (!g_stage_ok || !g_stage_bufs_ready) { return; }
     {
         std::lock_guard<std::mutex> lk2(g_moe_layer_mutex);
@@ -5846,7 +5782,10 @@ static void llama_moe_layer_remap_cb(ggml_tensor * dst, const ggml_tensor * a, i
     llama_moe_flatten_ids(a, flat);
 
     const int64_t diag_lock0 = ggml_time_us();
-    std::lock_guard<std::mutex> lock(g_moe_layer_mutex);
+    std::unique_lock<std::mutex> lock(g_moe_layer_mutex);
+    if (n >= c->capacity || (c->sync_budget >= n_used && c->sync_cover == 0.0f)) {
+        moe_wait_for_slots(lock, c);
+    }
     const int64_t diag_t0 = ggml_time_us();
     if (getenv("LLAMA_MOE_PFDBG") && n_tokens == 1 && c->il >= 0 && c->il < 3 && flat.size() >= 6) {
         int res_n = 0;
@@ -7173,7 +7112,8 @@ static void llama_moe_layer_remap_group_cb(ggml_tensor * dst, const ggml_tensor 
     llama_moe_flatten_ids(a, flat);
 
     const int64_t diag_lock0 = ggml_time_us();
-    std::lock_guard<std::mutex> lock(g_moe_layer_mutex);
+    std::unique_lock<std::mutex> lock(g_moe_layer_mutex);
+    moe_wait_for_slots(lock, c);
     // sweep-path wait goes to the sweep counter. It used to land in g_diag_lockwait_ns, which only the
     // decode print reads and resets, so a whole prefill worth of contention showed up as decode LOCK-WAIT
     // in the first print after the prompt.
@@ -7293,18 +7233,7 @@ static void llama_moe_layer_remap_group_cb(ggml_tensor * dst, const ggml_tensor 
             if (c->slot_expert[(size_t) s] < 0) { victim = s; break; }
             if (c->slot_age[(size_t) s] < oldest) { oldest = c->slot_age[(size_t) s]; victim = s; }
         }
-        // The pin-only argument (|need| <= group span <= capacity, only this group holds pins) guarantees
-        // an UNPINNED slot remains - but the loop above also skips slots the background async loader is
-        // mid-write on (slot_loading), and the loader is deliberately NOT suspended during a sweep. On a
-        // full group (|need| == capacity) the single unpinned slot can be exactly the one the loader is
-        // writing, leaving no victim. Mirror the single-pass remap (llama_moe_layer_remap_cb): stop here
-        // and let the remaining in-group experts fall through to a zero sentinel for this ubatch (the dst
-        // writer below already maps expert_slot < 0 to a sentinel). Spin-waiting would deadlock - the
-        // loader's publish needs THIS mutex - so drop rather than wait: a little quality for one ubatch
-        // step, never a torn read. (Was GGML_ASSERT(victim >= 0), which crashed on this benign race.)
-        if (victim < 0) {
-            break;
-        }
+        GGML_ASSERT(victim >= 0); // group span <= capacity, no pending writes
         const int old_e = c->slot_expert[(size_t) victim];
         if (old_e >= 0 && old_e < c->n_expert) {
             ggml_backend_tensor_set(c->slot_table, &c->capacity, (size_t) old_e * sizeof(int32_t), sizeof(int32_t));
@@ -7526,7 +7455,8 @@ static void llama_moe_tiered_sweep_group_cb(ggml_tensor * dst, int ith, int nth,
     llama_moe_flatten_ids(a, flat);
 
     const int64_t diag_lock0 = ggml_time_us();
-    std::lock_guard<std::mutex> lock(g_moe_layer_mutex);
+    std::unique_lock<std::mutex> lock(g_moe_layer_mutex);
+    moe_wait_for_slots(lock, c_hi, c_lo);
     if (getenv("LLAMA_MOE_DIAG")) { g_diag_sweep_lockwait_ns += (uint64_t) (ggml_time_us() - diag_lock0); }
 
     // New pin generation on BOTH caches - the `dep` edge (see the entry function) ordered the previous
@@ -7628,9 +7558,7 @@ static void llama_moe_tiered_sweep_group_cb(ggml_tensor * dst, int ith, int nth,
                 if (c->slot_expert[(size_t) s] < 0)     { victim = s; break; }
                 if (c->slot_age[(size_t) s] < oldest)   { oldest = c->slot_age[(size_t) s]; victim = s; }
             }
-            if (victim < 0) {
-                break; // benign loader race: let the remaining experts fall through to a sentinel below
-            }
+            GGML_ASSERT(victim >= 0);
             const int old_e = c->slot_expert[(size_t) victim];
             if (old_e >= 0 && old_e < c->n_expert) {
                 ggml_backend_tensor_set(c->slot_table, &c->capacity, (size_t) old_e * sizeof(int32_t), sizeof(int32_t));
@@ -8615,6 +8543,10 @@ void llama_moe_cache_shutdown(void) {
     }
     // free the locked RAM residency pools and no-mmap file handles (loader stopped, no concurrent access)
     std::lock_guard<std::mutex> lock(g_moe_layer_mutex);
+
+    g_moe_compute_io.shutdown();
+    g_moe_loader_io.shutdown();
+    g_moe_stage_io.shutdown();
 
     // Persist the learned per-layer expert scores (LLAMA_MOE_SCORE_FILE) so the next run warm-starts
     // residency instead of re-learning the hot set over ~1400 tokens. Keyed by expert tensor name (stable

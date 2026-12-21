@@ -282,7 +282,7 @@ void ggml_cuda_mul_mat_q(
         ne00, ne01, ne_get_rows, s01, ne_get_rows, s1,
         ne02, ne02, s02, s12, s2,
         ne03, ne13, s03, s13, s3,
-        use_stream_k, ne12, use_native_fp4};
+        use_stream_k, ne12, use_native_fp4, /*whole_tiles=*/ n_real != ne02};
 
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream);
 }
@@ -460,7 +460,7 @@ void ggml_cuda_mul_mat_id_2t_mmq(
             ne00, ne01, ne_get_rows, s01, ne_get_rows, s1,
             (int64_t) n_real_hi, (int64_t) n_real_hi, s02, y_s12, s2,
             ne03, ne13, s03, y_s13, s3,
-            use_stream_k, ne12};
+            use_stream_k, ne12, /*use_native_fp4=*/ false, /*whole_tiles=*/ n_real_hi != n_slots_hi};
         ggml_cuda_mul_mat_q_switch_type(ctx, args, stream);
     }
 
@@ -475,7 +475,7 @@ void ggml_cuda_mul_mat_id_2t_mmq(
             ne00, ne01, ne_get_rows, s01, ne_get_rows, s1,
             (int64_t) n_real_lo, (int64_t) n_real_lo, s02, y_s12, s2,
             ne03, ne13, s03, y_s13, s3,
-            use_stream_k, ne12};
+            use_stream_k, ne12, /*use_native_fp4=*/ false, /*whole_tiles=*/ n_real_lo != n_slots_lo};
         ggml_cuda_mul_mat_q_switch_type(ctx, args, stream);
     }
 }

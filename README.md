@@ -37,7 +37,8 @@ DeepSeek-V4.1 keeps its Engram lookup tables in a separate GGUF shard. The loade
 split name, so link `DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf` as
 `...-IQ2_XXS-00006-of-00006.gguf` next to the other shards (a hardlink works on NTFS and avoids copying
 110 GB). The tables are mmap'd and read lazily, one block of rows per token; do not use `--no-mmap`, which
-would force the whole table into RAM.
+would force the whole table into RAM. DeepSeek-V4.1 checkpoints now include the preceding token IDs for
+Engram. Rebuild saved V4.1 prompt caches from the original tokens if they predate this change.
 
 On top of upstream speculative decoding, the fork can also run the draft model on a second machine over the
 network (`draft-remote`), keeping the target model and verification local. See
@@ -143,7 +144,8 @@ actually reach for:
 | `LLAMA_MOE_STAGE_KEEP=1` | off | Keep the staging buffers at the first decode token (for verify/decode use). Default releases them, matching prefill-only use. |
 | `LLAMA_MOE_STAGE_DECODE_CAP=N` | auto | Cap to rebuild after a one-shot staged prefill. Set 18 on the 384-expert dsv4.1 model so a 3-token draft verify (3 x 6 = 18) still fits the rebuilt cache. The buffers are released and the next graph rebuilds at this cap; with no value the auto sizer decides. |
 | `--no-warmup` | - | On `llama-server`, the startup warmup consumes the one-shot staged prefill; pass this flag if you want the first real prompt to use staging. |
-| `LLAMA_MOE_IO_THREADS=N` | `16` | Parallel disk-read threads for expert loads. Raise on fast NVMe. |
+| `LLAMA_MOE_IO_THREADS=N` | `16` | Maximum parallel readers per expert loading pool. Workers are reused across layers and tokens. |
+| `LLAMA_MOE_FILE_CACHE=0` | on | By default each reader keeps a private file stream per shard until pool shutdown. Set to 0 to close the streams after each job. A failed private open falls back to a shared stream with the seek and read locked together. |
 | `LLAMA_MOE_H2D_RING=N` | `2` | Overlaps expert H2D with expert reads. A read submits its copy (disk staging or a RAM/mmap source) as soon as its bytes are available, instead of waiting for the whole read phase; staged slots are ringed so a slot is reused only after the device drains. `0` restores the old shape. Decode loads one unit per thread and never wraps, so `1` and `2` are identical there - use `1` to halve the pinned memory; raise to 3-4 only if a staged prefill still spends time in the drain. Costs `N x io_threads x projections x expert_slab` of pinned host memory. Measured on dsv4.1 Q2 / 4090D decode: +11% at normal system pressure, +19-27% under memory pressure, output md5 unchanged. |
 | `LLAMA_MOE_FUSED=1` | off | Fused CUDA MoE-FFN op (eliminates the per-layer scheduler split). Quality-identical. Measured -2 to -3% on the current H2D-overlap decode path (it was ~20% slower before that overlap), so it is off by default. Enable only where the split, not the load, dominates. |
 | `LLAMA_MOE_CPU_LANE_H2D_ONLY=1` | off | Decode-only CPU expert lane: compute sync-load misses on the CPU instead of H2D. Requires `LLAMA_MOE_FUSED=1`. |

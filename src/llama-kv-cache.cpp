@@ -1018,7 +1018,10 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 
         // if we have enough unused cells before the current head ->
         //   better to start searching from the beginning of the cache, hoping to fill it
-        if (head_cur > cells.get_used() + 2*n_tokens) {
+        if (preserve_swa_layout()) {
+            // Holes before the window are intentional after a checkpoint restore.
+            if (cells.get_used() == 0) { head_cur = 0; }
+        } else if (head_cur > cells.get_used() + 2*n_tokens) {
             head_cur = 0;
         }
 
@@ -1856,6 +1859,11 @@ bool llama_kv_cache::has_cell_ext() const {
     return hparams.n_pos_per_embd() > 1 || hparams.ple_n_heads > 0;
 }
 
+bool llama_kv_cache::preserve_swa_layout() const {
+    // DeepSeek 4.1 state v2. Moving the live rows changes the Flash Attention reduction order.
+    return n_swa > 0 && model.arch == LLM_ARCH_DEEPSEEK41 && hparams.ple_n_heads > 0 && hparams.n_pos_per_embd() == 1;
+}
+
 void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
     const uint32_t n_tokens = ubatch.n_tokens;
 
@@ -2268,6 +2276,10 @@ const slot_info_vec_t *   sinfos_in) {
 
 void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id) const {
     const auto & cells = v_cells[cr.strm];
+    const bool save_layout = seq_id != -1 && preserve_swa_layout();
+    if (save_layout) {
+        io.write(&v_heads[cr.strm], sizeof(uint32_t));
+    }
 
     for (const auto & range : cr.data) {
         for (uint32_t i = range.first; i < range.second; ++i) {
@@ -2287,7 +2299,8 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
             io.write(&pos,      sizeof(pos));
             io.write(&n_seq_id, sizeof(n_seq_id));
 
-            if (hparams.n_pos_per_embd() > 1) {
+            if (save_layout) { io.write(&i, sizeof(i)); }
+            if (has_cell_ext()) {
                 const llama_kv_cell_ext ext = cells.ext_get(i);
                 io.write(&ext, sizeof(ext));
             }
@@ -2404,7 +2417,20 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
 
     if (dest_seq_id != -1) {
         // single sequence
+        if (cell_count > cells.size()) { return false; }
         seq_rm(dest_seq_id, -1, -1);
+
+        const bool saved_layout = preserve_swa_layout();
+        uint32_t saved_head = 0;
+        bool use_layout = saved_layout && !sinfo_in;
+        if (saved_layout) {
+            io.read(&saved_head, sizeof(saved_head));
+            use_layout = use_layout && saved_head <= cells.size();
+            sinfo.resize(1);
+            sinfo.s0 = sinfo.s1 = strm;
+            sinfo.strm[0] = strm;
+            sinfo.idxs[0].resize(cell_count);
+        }
 
         llama_batch_allocr balloc(hparams.n_pos_per_embd());
 
@@ -2424,12 +2450,21 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
                 return false;
             }
 
-            if (hparams.n_pos_per_embd() > 1) {
+            if (saved_layout) {
+                uint32_t & idx = sinfo.idxs[0][i];
+                io.read(&idx, sizeof(idx));
+                if (i > 0 && idx <= sinfo.idxs[0][i-1]) { return false; }
+                // A different stream size or another sequence can require relocation.
+                use_layout = use_layout && idx < cells.size() && cells.is_empty(idx);
+            }
+            if (has_cell_ext()) {
                 llama_kv_cell_ext ext;
                 io.read(&ext, sizeof(ext));
 
-                ubatch.pos[i + ubatch.n_tokens]   = ext.y;
-                ubatch.pos[i + ubatch.n_tokens*2] = ext.x;
+                if (hparams.n_pos_per_embd() > 1) {
+                    ubatch.pos[i + ubatch.n_tokens]   = ext.y;
+                    ubatch.pos[i + ubatch.n_tokens*2] = ext.x;
+                }
                 ubatch.token[i] = ext.tok; // PLE hashes the preceding token IDs after restore.
             }
 
@@ -2469,7 +2504,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
                     return false;
                 }
             }
-        } else {
+        } else if (!use_layout) {
             sinfo = find_slot(ubatch, false);
             if (sinfo.empty()) {
                 LLAMA_LOG_ERROR("%s: failed to find %d available cells in kv cache\n", __func__,  cell_count);
@@ -2478,6 +2513,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
         }
 
         apply_ubatch(sinfo, ubatch);
+        if (use_layout) { head = saved_head; }
 
         LLAMA_LOG_DEBUG("%s: cell_count = %d, dest_seq_id = %d\n", __func__, cell_count, dest_seq_id);
 
@@ -2513,7 +2549,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
 
             cells.pos_set(i, pos);
 
-            if (hparams.n_pos_per_embd() > 1) {
+            if (has_cell_ext()) {
                 llama_kv_cell_ext ext;
                 io.read(&ext, sizeof(ext));
                 cells.ext_set(i, ext);
