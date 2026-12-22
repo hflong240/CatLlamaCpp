@@ -239,6 +239,20 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
     ms.add_kv(LLM_KV_SSM_STATE_SIZE,            uint32_t(128));
     ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK,        n_head);
     ms.add_kv(LLM_KV_SSM_GROUP_COUNT,           arch == LLM_ARCH_PLAMO2 ? 0 : uint32_t(2));
+    if (arch == LLM_ARCH_NEMOCHONK) {
+        std::vector<uint32_t> kv(n_layer), ff(n_layer), ff_exp(n_layer);
+        kv[1] = 1;
+        ff[0] = ff_exp[1] = n_ff;
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, kv);
+        ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH, ff);
+        ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, ff_exp);
+        ms.add_kv(LLM_KV_SSM_INNER_SIZE,        n_head*64);
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT, uint32_t(3));
+        ms.add_kv(LLM_KV_ROUTER_BIAS_SPACE,     "logit");
+        ms.add_kv(LLM_KV_MOE_LATENT_SIZE,       n_embd/2);
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE,  3.16f);
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM,   true);
+    }
     ms.add_kv(LLM_KV_KDA_HEAD_DIM,              uint32_t(128));
     ms.add_kv(LLM_KV_WKV_HEAD_SIZE,             n_embd/n_head);
     ms.add_kv(LLM_KV_SHORTCONV_L_CACHE,         uint32_t(3));
@@ -330,6 +344,60 @@ static std::vector<float> get_logits(
     return ret;
 }
 
+static double check_draft_rollback(llama_model * model, const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref) {
+    const uint32_t n_vocab     = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    const uint32_t n_tokens    = tokens.size();
+    const uint32_t n_draft_max = 2;
+
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx           = 0;
+    ctx_params.n_threads       = 4;
+    ctx_params.n_threads_batch = 4;
+    ctx_params.n_ubatch        = 64;
+    ctx_params.n_rs_seq        = n_draft_max;
+
+    llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
+    if (!lctx) {
+        throw std::runtime_error("failed to create llama context");
+    }
+
+    llama_batch batch = llama_batch_init(n_tokens, 0, 1);
+    for (uint32_t pos = 0; pos < n_tokens/2; pos++) {
+        common_batch_add(batch, tokens[pos], pos, {0}, false);
+    }
+    if (llama_decode(lctx.get(), batch)) {
+        llama_batch_free(batch);
+        throw std::runtime_error("failed to decode batch");
+    }
+
+    std::vector<float> logits;
+    std::vector<float> ref;
+    for (uint32_t pos = n_tokens/2; pos < n_tokens; pos++) {
+        common_batch_clear(batch);
+        common_batch_add(batch, tokens[pos], pos, {0}, true);
+        const uint32_t n_draft = pos % (n_draft_max + 1);
+        for (uint32_t i = 1; i <= n_draft && pos + i < n_tokens; i++) {
+            common_batch_add(batch, (tokens[pos] + i) % n_vocab, pos + i, {0}, true);
+        }
+        if (llama_decode(lctx.get(), batch)) {
+            llama_batch_free(batch);
+            throw std::runtime_error("failed to decode batch");
+        }
+
+        const float * logits_ith = llama_get_logits_ith(lctx.get(), 0);
+        logits.insert(logits.end(), logits_ith, logits_ith + n_vocab);
+        ref.insert(ref.end(), logits_ref.begin() + (size_t) pos*n_vocab, logits_ref.begin() + (size_t) (pos + 1)*n_vocab);
+
+        if (!llama_memory_seq_rm(llama_get_memory(lctx.get()), 0, pos + 1, -1)) {
+            llama_batch_free(batch);
+            throw std::runtime_error("failed to reject the drafts");
+        }
+    }
+
+    llama_batch_free(batch);
+    return nmse(ref, logits);
+}
+
 static bool moe_mandatory(const llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_LLAMA4:
@@ -340,6 +408,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_QWEN3VLMOE:
         case LLM_ARCH_QWEN35MOE:
         case LLM_ARCH_QWEN4EXP:
+        case LLM_ARCH_NEMOCHONK:
         case LLM_ARCH_PHIMOE:
         case LLM_ARCH_DBRX:
         case LLM_ARCH_OLMOE:
@@ -610,6 +679,14 @@ static int test_backends(const llm_arch target_arch, const size_t seed, const gg
                         if (nmse_val > 1e-4) {
                             all_ok = false;
                             status_nmse = "\033[1;31mFAIL\033[0m";
+                        }
+                        if (arch == LLM_ARCH_NEMOCHONK) {
+                            const double rollback = check_draft_rollback(model_and_ctx_dev.first.get(), tokens, logits_dev);
+                            if (!(rollback <= 1e-4)) {
+                                all_ok = false;
+                                status_nmse = "\033[1;31mFAIL\033[0m";
+                                snprintf(nmse_str, sizeof(nmse_str), "(%.2e)", rollback);
+                            }
                         }
                     }
 

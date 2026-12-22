@@ -444,8 +444,23 @@ private:
         return operand;
     }
 
-    statement_ptr parse_filter_expression() {
+    statement_ptr parse_unary_expression() {
+        // A sign in operand position is unary, including after a keyword such as "else".
+        const size_t start = current;
+        while (is(token::additive_binary_operator) && peek().value != "~") {
+            ++current;
+        }
+        size_t end = current;
         auto operand = parse_call_member_expression();
+        while (end > start) {
+            --end;
+            operand = mk_stmt<unary_expression>(end, tokens[end], std::move(operand));
+        }
+        return operand;
+    }
+
+    statement_ptr parse_filter_expression() {
+        auto operand = parse_unary_expression();
         while (is(token::pipe)) {
             size_t start_pos = current;
             ++current; // consume pipe

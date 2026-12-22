@@ -183,7 +183,8 @@ llama_context::llama_context(
     cparams.flash_attn = params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED;
     cparams.auto_fa    = params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO;
 
-    cparams.fused_gdn_ar = true;
+    // Multi-update GDN uses the chunked kernel even for a single token.
+    cparams.fused_gdn_ar = hparams.ssm_householder_count <= 1;
     cparams.fused_gdn_ch = true;
     cparams.auto_fgdn    = true;
 
@@ -2710,6 +2711,7 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         model.arch == LLM_ARCH_QWEN35 ||
         model.arch == LLM_ARCH_QWEN35MOE ||
         model.arch == LLM_ARCH_QWEN4EXP ||
+        model.arch == LLM_ARCH_NEMOCHONK ||
         model.arch == LLM_ARCH_DEEPSEEK4 ||
         model.arch == LLM_ARCH_DEEPSEEK41 ||
         model.arch == LLM_ARCH_DFLASH ||

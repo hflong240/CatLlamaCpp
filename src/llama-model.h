@@ -321,6 +321,8 @@ struct llama_layer {
     // ff MoE latent proj
     struct ggml_tensor * ffn_latent_down = nullptr;
     struct ggml_tensor * ffn_latent_up   = nullptr;
+    struct ggml_tensor * ffn_pre_exp_norm = nullptr;
+    struct ggml_tensor * ffn_routed_norm  = nullptr;
 
     // ff shared expert (shexp)
     struct ggml_tensor * ffn_gate_inp_shexp = nullptr;
@@ -471,6 +473,15 @@ struct llama_layer {
     // openai-moe
     struct ggml_tensor * attn_sinks = nullptr;
 
+    // NemoChonk
+    struct ggml_tensor * hc_attn_mix   = nullptr;
+    struct ggml_tensor * hc_attn_read  = nullptr;
+    struct ggml_tensor * hc_attn_write = nullptr;
+    struct ggml_tensor * hc_ffn_mix    = nullptr;
+    struct ggml_tensor * hc_ffn_read   = nullptr;
+    struct ggml_tensor * hc_ffn_write  = nullptr;
+    struct ggml_tensor * hc_moe_read   = nullptr;
+
     // DeepSeek-V4
     struct ggml_tensor * attn_kv_norm = nullptr;
     struct ggml_tensor * hc_attn_fn   = nullptr;
@@ -516,6 +527,8 @@ struct llama_layer {
     // DSA (deepseek sparse attention)
     struct ggml_tensor * indexer_k_norm   = nullptr;
     struct ggml_tensor * indexer_k_norm_b = nullptr;
+    struct ggml_tensor * indexer_q_norm   = nullptr;
+    struct ggml_tensor * indexer_q_norm_b = nullptr;
     struct ggml_tensor * indexer_proj     = nullptr;
     struct ggml_tensor * indexer_attn_k   = nullptr;
     struct ggml_tensor * indexer_attn_q_b = nullptr; // note: for lora a/b, not bias
@@ -638,6 +651,8 @@ struct llama_model {
     // NextN/MTP model-level projections
     struct ggml_tensor * nextn_proj_pre  = nullptr;
     struct ggml_tensor * nextn_proj_post = nullptr;
+
+    struct ggml_tensor * hc_head_read  = nullptr; // NemoChonk
 
     // DeepSeek-V4
     struct ggml_tensor * hc_head_fn    = nullptr;

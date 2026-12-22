@@ -563,10 +563,13 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
 
     const int64_t D = S_v * S_v * H_v;
     const int64_t K = cparams.n_rs_seq + 1;
+    // The kernel snapshots updates. Keep only the last update of each token.
+    const int64_t steps = hparams.ssm_householder_count ? hparams.ssm_householder_count : 1;
+    GGML_ASSERT(n_seq_tokens == ubatch.n_seq_tokens*steps);
 
     // TODO: remove pad + simplify
     ggml_tensor * s_3d     = ggml_reshape_3d(ctx0, s, D, 1, n_seqs);
-    ggml_tensor * s_3d_pad = ggml_pad       (ctx0, s_3d, 0, K - 1, 0, 0);
+    ggml_tensor * s_3d_pad = ggml_pad       (ctx0, s_3d, 0, (K - 1)*steps, 0, 0);
 
     ggml_tensor * gdn_out = ggml_gated_delta_net(ctx0, q, k, v, g, b, s_3d_pad);
     if (n_seq_tokens > 1) {
@@ -594,7 +597,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
             ggml_row_size(gdn_out->type, S_v),
             ggml_row_size(gdn_out->type, S_v * S_v),
             ggml_row_size(gdn_out->type, S_v * S_v * H_v),
-            ggml_row_size(gdn_out->type, attn_score_elems + k_i * state_size_per_snap));
+            ggml_row_size(gdn_out->type, attn_score_elems + k_i * steps * state_size_per_snap));
 
         ggml_tensor * dst = ggml_view_2d(ctx0, ssm_states_all,
             hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1],

@@ -238,6 +238,9 @@ def main() -> None:
             assert hparams.get("vision_encoder") is not None, "This model does not support multimodal"
             from conversion.pixtral import PixtralModel
             model_class = PixtralModel
+        elif hparams.get("gdp") is not None and hparams.get("hybrid_layer_pattern"):
+            from conversion.nemochonk import NemoChonkModel
+            model_class = NemoChonkModel
         elif hparams.get("moe") is not None:
             from conversion.mistral import MistralMoeModel
             model_class = MistralMoeModel
@@ -252,8 +255,8 @@ def main() -> None:
         if args.mtp or args.no_mtp:
             from conversion.qwen import _Qwen35MtpMixin
             from conversion.step3 import Step35Model
-            if not (issubclass(model_class, _Qwen35MtpMixin) or issubclass(model_class, Step35Model)):
-                logger.error("--mtp / --no-mtp are only supported for Qwen3.5/3.6 and Step3.5 text variants today")
+            if not (issubclass(model_class, (_Qwen35MtpMixin, Step35Model)) or getattr(model_class, "supports_mtp_export", False)):
+                logger.error("--mtp / --no-mtp are only supported for Qwen3.5/3.6, Step3.5 and NemoChonk text variants")
                 sys.exit(1)
             if args.no_mtp:
                 model_class.no_mtp = True
