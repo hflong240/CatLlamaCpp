@@ -4563,6 +4563,12 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
     // copy the embeddings to the location passed by the user
     if (vec != nullptr) {
         ggml_backend_tensor_get(embeddings, vec, 0, ggml_nbytes(embeddings));
+        // Reject non-finite Pixtral embeddings before they contaminate the decoder's recurrent state.
+        if (ctx->proj_type() == PROJECTOR_TYPE_PIXTRAL &&
+                !ggml_validate_row_data(embeddings->type, vec, ggml_nbytes(embeddings))) {
+            LOG_ERR("%s: non-finite Pixtral image embeddings\n", __func__);
+            return false;
+        }
     }
 
     // Debug: dump final embeddings if MTMD_DEBUG_EMBEDDINGS is set

@@ -3163,7 +3163,9 @@ private:
                             SLT_ERR(slot, "failed to process image, res = %d\n", res);
                             send_error(slot, "failed to process image", ERROR_TYPE_SERVER);
                             slot.release();
-                            continue;
+                            // A rejected image completes the request without producing a decode batch.
+                            n_empty_consecutive = 0;
+                            break;
                         }
 
                         if (ctx_dft && llama_get_ctx_other(ctx_dft.get()) != ctx_tgt) {
@@ -3186,6 +3188,11 @@ private:
                         }
 
                         has_mtmd = true;
+                    }
+
+                    // release() clears slot.task. Skip the rest of this slot, including text batching.
+                    if (!slot.is_processing()) {
+                        continue;
                     }
 
                     const int32_t n_before_user = slot.task->params.n_before_user;
