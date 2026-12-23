@@ -17,6 +17,65 @@ void mtmd_image_preprocessor::img_u8_to_f32(const clip_image_u8 & src, clip_imag
     dst.from_u8(src);
 }
 
+// cv2.INTER_CUBIC on float32 pixels, without antialiasing or clipping
+void clip_image_f32::resize_bicubic_opencv(const clip_image_u8 & img, clip_image_size size) {
+    const auto src = img.get_size();
+    if (src == size) {
+        from_u8(img);
+        return;
+    }
+    set_size(size, img.is_placeholder(), false);
+    if (img.is_placeholder()) {
+        return;
+    }
+
+    struct filter {
+        int idx[4];
+        float w[4];
+    };
+    auto filters = [](int in, int out) {
+        std::vector<filter> result(out);
+        const double scale = double(in) / out;
+        constexpr float a = -0.75f;
+        for (int i = 0; i < out; ++i) {
+            const float pos = float((i + 0.5) * scale - 0.5);
+            const int base = int(std::floor(pos));
+            const float x = pos - base;
+            const float y = 1.0f - x;
+            auto & f = result[i];
+            for (int j = 0; j < 4; ++j) {
+                f.idx[j] = std::max(0, std::min(base + j - 1, in - 1));
+            }
+            f.w[0] = a*x*y*y;
+            f.w[1] = ((a + 2)*x - (a + 3))*x*x + 1;
+            f.w[2] = ((a + 2)*y - (a + 3))*y*y + 1;
+            f.w[3] = 1 - f.w[0] - f.w[1] - f.w[2];
+        }
+        return result;
+    };
+
+    const auto cols = filters(src.width,  size.width);
+    const auto rows = filters(src.height, size.height);
+    size_t offset = 0;
+    for (const auto & row : rows) {
+        for (const auto & col : cols) {
+            float rgb[3] = {};
+            for (int j = 0; j < 4; ++j) {
+                for (int i = 0; i < 4; ++i) {
+                    const auto pixel = img.get_pixel(col.idx[i], row.idx[j]);
+                    const float w = col.w[i] * row.w[j];
+                    for (int c = 0; c < 3; ++c) {
+                        rgb[c] += pixel[c] * w;
+                    }
+                }
+            }
+            for (float v : rgb) {
+                buf[offset++] = v / 255.0f;
+            }
+        }
+    }
+}
+
 // set of tools to manipulate images
 // in the future, we can have HW acceleration by allowing this struct to access 3rd party lib like imagick or opencv
 struct img_tool {
@@ -144,7 +203,8 @@ struct img_tool {
     // calculate the size of the **resized** image, while preserving the aspect ratio
     // the calculated size will have min_pixels <= W*H <= max_pixels
     // this is referred as "smart_resize" in transformers code
-    static clip_image_size calc_size_preserved_ratio(const clip_image_size & inp_size, const int align_size, const int min_pixels, const int max_pixels) {
+    static clip_image_size calc_size_preserved_ratio(const clip_image_size & inp_size, const int align_size,
+            const int min_pixels, const int max_pixels, bool align_up = false) {
         GGML_ASSERT(align_size > 0);
         const int width  = inp_size.width;
         const int height = inp_size.height;
@@ -153,9 +213,8 @@ struct img_tool {
         auto ceil_by_factor  = [f = align_size](float x) { return static_cast<int>(std::ceil(x / static_cast<float>(f))) * f; };
         auto floor_by_factor = [f = align_size](float x) { return static_cast<int>(std::floor(x / static_cast<float>(f))) * f; };
 
-        // always align up first
-        int h_bar = std::max(align_size, round_by_factor(height));
-        int w_bar = std::max(align_size, round_by_factor(width));
+        int h_bar = std::max(align_size, align_up ? ceil_by_factor(height) : round_by_factor(height));
+        int w_bar = std::max(align_size, align_up ? ceil_by_factor(width)  : round_by_factor(width));
 
         if (h_bar * w_bar > max_pixels) {
             const auto beta = std::sqrt(static_cast<float>(height * width) / max_pixels);
@@ -167,6 +226,11 @@ struct img_tool {
             w_bar = ceil_by_factor(width * beta);
         }
 
+        // A very thin image still needs one full patch on the short side.
+        if (align_up && int64_t(w_bar) * h_bar > max_pixels) {
+            int & longer = w_bar > h_bar ? w_bar : h_bar;
+            longer = std::max(align_size, max_pixels / std::min(w_bar, h_bar) / align_size * align_size);
+        }
         return {w_bar, h_bar};
     }
 
@@ -929,14 +993,27 @@ bool mtmd_image_preprocessor_dyn_size::preprocess(const clip_image_u8 & img, cli
 
 bool mtmd_image_preprocessor_longest_edge::preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) {
     GGML_ASSERT(hparams.image_longest_edge > 0);
-    clip_image_u8 resized_image;
     const clip_image_size original_size = img.get_size();
     // the original pixtral model doesn't have n_merge
     const int cur_merge = hparams.n_merge == 0 ? 1 : hparams.n_merge;
+    const int align_size = hparams.patch_size * cur_merge;
+    if (hparams.image_resize_algo == RESIZE_ALGO_BICUBIC_OPENCV) {
+        // NemoChonk rounds to the nearest even pixel on ties, then aligns up to merged patches.
+        const double ratio = std::max(1.0, double(std::max(original_size.width, original_size.height)) / hparams.image_longest_edge);
+        auto resize = [ratio](int edge) { return std::max(1, int(std::nearbyint(edge / ratio))); };
+        const clip_image_size size = { resize(original_size.width), resize(original_size.height) };
+        const clip_image_size target_size = img_tool::calc_size_preserved_ratio(
+                size, align_size, hparams.image_min_pixels, hparams.image_max_pixels, true);
+        clip_image_f32_ptr resized(clip_image_f32_init());
+        resized->resize_bicubic_opencv(img, target_size);
+        resized->normalize(hparams.image_mean, hparams.image_std);
+        output.entries.push_back(std::move(resized));
+        return true;
+    }
+
+    clip_image_u8 resized_image;
     const clip_image_size target_size = img_tool::calc_size_preserved_ratio(
-        original_size,
-        hparams.patch_size * cur_merge,
-        hparams.image_longest_edge);
+        original_size, align_size, hparams.image_longest_edge);
     img_tool::resize(img, resized_image, target_size,
                         hparams.image_resize_algo,
                         hparams.image_resize_pad,

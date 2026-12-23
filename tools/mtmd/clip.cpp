@@ -1372,7 +1372,25 @@ struct clip_model_loader {
                         hparams.image_resize_algo = RESIZE_ALGO_BILINEAR;
                         hparams.rope_theta = 10000.0f;
                         get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
-                        hparams.set_limit_image_tokens(8, 1024);
+                        std::string algo;
+                        get_string(KEY_IMAGE_RESIZE_ALGO, algo, false);
+                        if (algo == "bicubic_opencv") {
+                            hparams.image_longest_edge = hparams.image_size;
+                            get_u32(KEY_PREPROC_IMAGE_SIZE, hparams.image_longest_edge, false);
+                            const int64_t patch = int64_t(hparams.patch_size) * hparams.n_merge;
+                            if (patch <= 0 || hparams.image_longest_edge <= 0) {
+                                throw std::runtime_error("Invalid Pixtral preprocessing dimensions");
+                            }
+                            const int64_t side = (hparams.image_longest_edge + patch - 1) / patch;
+                            if (side * patch > std::sqrt(std::numeric_limits<int>::max())) {
+                                throw std::runtime_error("Pixtral preprocessing image size is too large");
+                            }
+                            hparams.image_resize_algo = RESIZE_ALGO_BICUBIC_OPENCV;
+                            hparams.image_resize_pad = PAD_NONE;
+                            hparams.set_limit_image_tokens(0, int(side * side));
+                        } else {
+                            hparams.set_limit_image_tokens(8, 1024);
+                        }
                         hparams.set_warmup_n_tokens(256); // avoid OOM on warmup
                     } break;
                 case PROJECTOR_TYPE_LIGHTONOCR:
