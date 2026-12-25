@@ -938,6 +938,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat_stream() {
 }
 
 json server_task_result_cmpl_final::to_json_oaicompat_resp() {
+    const bool incomplete = nemochonk && stop == STOP_TYPE_LIMIT;
     common_chat_msg msg;
     if (!oaicompat_msg.empty()) {
         msg = oaicompat_msg;
@@ -972,7 +973,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp() {
             }})},
             {"id",     "msg_" + random_string()},
             {"role",   msg.role},
-            {"status", "completed"},
+            {"status", incomplete ? "incomplete" : "completed"},
             {"type",   "message"},
         });
     }
@@ -1004,12 +1005,31 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp() {
         }},
     };
 
+    if (incomplete) {
+        res["status"] = "incomplete";
+        res["completed_at"] = nullptr;
+        res["incomplete_details"] = { { "reason", "max_output_tokens" } };
+    }
     return res;
 }
+
+static void append_response_deltas(std::vector<json> & events, const std::vector<common_chat_msg_diff> & diffs,
+                                   const std::string & reasoning_id, const std::string & message_id,
+                                   bool & thinking_started, bool & text_started, std::string & function_id);
 
 json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
     std::vector<json> server_sent_events;
     std::vector<json> output;
+    const bool incomplete = nemochonk && stop == STOP_TYPE_LIMIT;
+
+    if (nemochonk && !oaicompat_msg_diffs.empty()) {
+        // The v15 parser commits tool calls (or their text fallback) at EOF.
+        bool thinking = had_thinking_block;
+        bool text = had_text_block;
+        std::string function_id;
+        append_response_deltas(server_sent_events, oaicompat_msg_diffs, oai_resp_reasoning_id, oai_resp_message_id,
+                               thinking, text, function_id);
+    }
 
     if (oaicompat_msg.reasoning_content != "") {
         const json output_item = json {
@@ -1060,7 +1080,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
         });
         const json output_item = {
             {"type",    "message"},
-            {"status",  "completed"},
+            {"status",  incomplete ? "incomplete" : "completed"},
             {"id",      oai_resp_message_id},
             {"content", json::array({content_part})},
             {"role",    "assistant"}
@@ -1095,15 +1115,16 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
     }
 
     std::time_t t = std::time(0);
+    const char * event = incomplete ? "response.incomplete" : "response.completed";
     server_sent_events.push_back(json {
-        {"event", "response.completed"},
+        {"event", event},
         {"data", json {
-            {"type", "response.completed"},
+            {"type", event},
             {"response", json {
                 {"id",         oai_resp_id},
                 {"object",     "response"},
                 {"created_at", t},
-                {"status",     "completed"},
+                {"status",     incomplete ? "incomplete" : "completed"},
                 {"model",      oaicompat_model},
                 {"output",     output},
                 {"usage",      json {
@@ -1116,6 +1137,9 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
         }}
     });
 
+    if (incomplete) {
+        server_sent_events.back()["data"]["response"]["incomplete_details"] = { { "reason", "max_output_tokens" } };
+    }
     return server_sent_events;
 }
 
@@ -1216,8 +1240,8 @@ json server_task_result_cmpl_final::to_json_anthropic_stream() {
     size_t thinking_block_index = 0;
     size_t text_block_index     = has_thinking ? 1 : 0;
 
-    bool thinking_block_started = false;
-    bool text_block_started     = false;
+    bool thinking_block_started = had_thinking_block;
+    bool text_block_started     = had_text_block;
     std::unordered_set<size_t> tool_calls_started;
 
     for (const auto & diff : oaicompat_msg_diffs) {
@@ -1589,7 +1613,15 @@ json server_task_result_cmpl_partial::to_json_oaicompat_resp() {
         });
     }
 
-    for (const common_chat_msg_diff & diff : oaicompat_msg_diffs) {
+    append_response_deltas(events, oaicompat_msg_diffs, oai_resp_reasoning_id, oai_resp_message_id,
+                           thinking_block_started, text_block_started, oai_resp_fc_id);
+    return events;
+}
+
+static void append_response_deltas(std::vector<json> & events, const std::vector<common_chat_msg_diff> & diffs,
+                                   const std::string & oai_resp_reasoning_id, const std::string & oai_resp_message_id,
+                                   bool & thinking_block_started, bool & text_block_started, std::string & oai_resp_fc_id) {
+    for (const common_chat_msg_diff & diff : diffs) {
         if (!diff.reasoning_content_delta.empty()) {
             if (!thinking_block_started) {
                 events.push_back(json {
@@ -1684,7 +1716,6 @@ json server_task_result_cmpl_partial::to_json_oaicompat_resp() {
             });
         }
     }
-    return events;
 }
 
 json server_task_result_cmpl_partial::to_json_oaicompat_asr() {

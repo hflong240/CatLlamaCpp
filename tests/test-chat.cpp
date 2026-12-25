@@ -2500,6 +2500,47 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
     }
 
     {
+        auto tst = peg_tester("models/templates/mistralai-NemoChonk.jinja", detailed_debug);
+        const std::string call = R"([TOOL_CALLS]special_function[ARGS]{"arg1": 1})";
+        const std::string invoice = R"({"amount": 123.45, "date": "2025-12-03"})";
+
+        tst.test("[THINK]ignore [TOOL_CALLS] here[/THINK]" + call)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .tools({ special_function_tool })
+            .expect_reasoning("ignore [TOOL_CALLS] here")
+            .expect_tool_calls({ { "special_function", R"({"arg1": 1})", {} } })
+            .expect_reconstruction()
+            .run();
+
+        tst.test(call + call)
+            .tools({ special_function_tool })
+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED)
+            .parallel_tool_calls(true)
+            .expect_tool_calls({ { "special_function", R"({"arg1": 1})", {} },
+                                 { "special_function", R"({"arg1": 1})", {} } })
+            .run();
+
+        tst.test("[THINK]check[/THINK]" + invoice)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .json_schema(invoice_schema)
+            .expect_reasoning("check")
+            .expect_content(invoice)
+            .run();
+
+        tst.test(invoice)
+            .tools({ special_function_tool })
+            .json_schema(invoice_schema)
+            .expect_content(invoice)
+            .run();
+
+        tst.test(call)
+            .tools({ special_function_tool })
+            .json_schema(invoice_schema)
+            .expect_tool_calls({ { "special_function", R"({"arg1": 1})", {} } })
+            .run();
+    }
+
+    {
         // NVIDIA Nemotron-3 Nano
         auto tst = peg_tester("models/templates/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16.jinja", detailed_debug);
 

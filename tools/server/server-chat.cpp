@@ -322,7 +322,7 @@ static void normalize_anthropic_billing_header(std::string & system_text) {
     }
 }
 
-json server_chat_convert_anthropic_to_oai(const json & body) {
+json server_chat_convert_anthropic_to_oai(const json & body, const server_chat_params & opt) {
     json oai_body;
 
     // Convert system prompt
@@ -523,6 +523,11 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
         if (body.contains(key)) {
             oai_body[key] = body.at(key);
         }
+    }
+
+    if (body.contains("output_config") && opt.use_jinja &&
+        common_chat_templates_is_nemochonk(opt.tmpls.get(), oai_body.contains("tools") && !oai_body.at("tools").empty())) {
+        oai_body["output_config"] = body.at("output_config");
     }
 
     // Handle Anthropic-specific thinking param

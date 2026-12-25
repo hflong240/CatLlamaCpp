@@ -15,6 +15,7 @@
 
 #include "nlohmann/json.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -286,6 +287,20 @@ struct common_chat_templates {
     std::unique_ptr<common_chat_template> template_default;  // always set (defaults to chatml)
     std::unique_ptr<common_chat_template> template_tool_use;
 };
+
+static bool is_nemochonk_template(const std::string & src) {
+    return src.find("[MODEL_SETTINGS]") != std::string::npos &&
+           src.find("reasoning_effort") != std::string::npos &&
+           (src.find("'max'") != std::string::npos || src.find("\"max\"") != std::string::npos) &&
+           src.find("[TOOL_CALLS]") != std::string::npos &&
+           src.find("[ARGS]") != std::string::npos &&
+           src.find("[CALL_ID]") == std::string::npos;
+}
+
+bool common_chat_templates_is_nemochonk(const common_chat_templates * tmpls, bool has_tools) {
+    const auto & tmpl = has_tools && tmpls->template_tool_use ? tmpls->template_tool_use : tmpls->template_default;
+    return is_nemochonk_template(tmpl->source());
+}
 
 common_chat_tool_choice common_chat_tool_choice_parse_oaicompat(const std::string & tool_choice) {
     if (tool_choice == "auto") {
@@ -783,6 +798,8 @@ const char * common_chat_format_name(common_chat_format format) {
             return "peg-native";
         case COMMON_CHAT_FORMAT_PEG_GEMMA4:
             return "peg-gemma4";
+        case COMMON_CHAT_FORMAT_PEG_NEMOCHONK:
+            return "peg-nemochonk";
         default:
             throw std::runtime_error("Unknown chat format");
     }
@@ -935,6 +952,85 @@ std::string common_chat_template_generation_prompt(
     const common_chat_template & tmpl,
     const autoparser::generation_params & inputs) {
     return common_chat_template_generation_prompt_impl(tmpl, inputs, std::nullopt, std::nullopt, std::nullopt);
+}
+
+static common_chat_params common_chat_params_init_nemochonk(const common_chat_template & tmpl,
+                                                            const autoparser::generation_params & inputs) {
+    common_chat_params data;
+    const bool tools      = !inputs.tools.empty() && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+    const bool required   = tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+    const bool structured = inputs.json_schema.is_object();
+
+    data.format             = COMMON_CHAT_FORMAT_PEG_NEMOCHONK;
+    data.supports_thinking  = true;
+    data.thinking_start_tag = "[THINK]";
+    data.thinking_end_tag   = "[/THINK]";
+    data.preserved_tokens   = { "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]" };
+    data.prompt             = common_chat_template_direct_apply_impl(tmpl, inputs);
+    data.generation_prompt  = common_chat_template_generation_prompt_impl(tmpl, inputs);
+
+    if (inputs.has_continuation()) {
+        const auto & msg = inputs.continue_msg;
+        data.generation_prompt = "[THINK]" + msg.reasoning_content;
+        if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
+            data.generation_prompt += "[/THINK]" + msg.render_content();
+        }
+        data.prompt += data.generation_prompt;
+    }
+
+    auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+        // "[T" can start either a thought or a tool call. Wait for the full tag.
+        auto start = p.literal("[THINK]");
+        auto thought = p.until("[/THINK]");
+        auto reasoning = p.optional(p.peek(start) + (inputs.reasoning_format == COMMON_REASONING_FORMAT_NONE
+            ? p.content(start + thought + "[/THINK]")
+            : start + p.reasoning(thought) + "[/THINK]"));
+        auto answer = structured ? p.content(p.schema(p.rest(), "response-format", inputs.json_schema))
+                                 : p.content(p.rest());
+        if (!tools) {
+            return structured ? reasoning << answer : reasoning + answer;
+        }
+
+        auto choice = p.choice();
+        foreach_function(inputs.tools, [&](const json & tool) {
+            const auto & fn = tool.at("function");
+            const std::string name = fn.at("name");
+            choice |= p.tool_open(p.tool_name(p.literal(name)) + "[ARGS]") + p.space() +
+                      p.tool_args(p.schema(p.json_object(), "tool-" + name + "-schema", fn.at("parameters")));
+        });
+        auto calls = p.trigger_rule("v15-calls", p.repeat(
+            "[TOOL_CALLS]" + choice, 1, inputs.parallel_tool_calls ? -1 : 1));
+
+        // Parse the stable prefix separately. A v15 call has no closing token.
+        auto prefix = p.rule("v15-prefix", structured
+            ? reasoning << (p.peek(p.literal("[TOOL_CALLS]")) | answer)
+            : reasoning + p.content(p.until("[TOOL_CALLS]")));
+        if (required) {
+            return reasoning << calls;
+        }
+        return structured ? reasoning << (calls | answer) : prefix + p.optional(calls);
+    });
+    data.parser = parser.save();
+    if (structured || tools) {
+        data.grammar_lazy = !structured && !required;
+        data.grammar = build_grammar([&](const common_grammar_builder & builder) {
+            foreach_function(inputs.tools, [&](const json & tool) {
+                auto schema = tool.at("function").at("parameters");
+                builder.resolve_refs(schema);
+            });
+            if (structured) {
+                auto schema = inputs.json_schema;
+                builder.resolve_refs(schema);
+            }
+            parser.build_grammar(builder, data.grammar_lazy);
+        });
+        if (data.grammar_lazy) {
+            data.grammar_triggers = { { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, "[TOOL_CALLS]" } };
+        }
+    } else {
+        data.grammar = inputs.grammar;
+    }
+    return data;
 }
 
 static common_chat_params common_chat_params_init_ministral_3(const common_chat_template &    tmpl,
@@ -2518,6 +2614,10 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
         const common_chat_template &          tmpl,
         const std::string &                   src,
         autoparser::generation_params & params) {
+    if (is_nemochonk_template(src)) {
+        return common_chat_params_init_nemochonk(tmpl, params);
+    }
+
     // Ministral/Mistral Large 3 - uses special reasoning structure fixes, can't use autoparser
     // Note: Mistral Small 3.2 uses [CALL_ID] which Ministral doesn't have, so we can distinguish them
     if (src.find("[SYSTEM_PROMPT]") != std::string::npos && src.find("[TOOL_CALLS]") != std::string::npos &&
@@ -2674,6 +2774,19 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
         params.json_schema = json::parse(inputs.json_schema);
     }
 
+    if (is_nemochonk_template(src)) {
+        if (params.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE) {
+            params.tools = json::array();
+        }
+        if (params.json_schema.is_object()) {
+            // Community templates take json_schema, mistral-common takes response_format.
+            params.extra_context["json_schema"] = params.json_schema;
+            params.extra_context["response_format"] = {
+                { "type", "json_schema" }, { "json_schema", { { "schema", params.json_schema } } }
+            };
+        }
+    }
+
     params.parallel_tool_calls = inputs.parallel_tool_calls;
 
     if (params.tools.is_array()) {
@@ -2818,6 +2931,36 @@ common_chat_msg common_chat_parse(const std::string &               input,
     return common_chat_peg_parse(params.parser, input, is_partial, params);
 }
 
+static common_chat_msg parse_nemochonk_tools(const common_peg_arena & parser, common_peg_parse_context & ctx,
+                                             bool is_partial, bool parse_tool_calls) {
+    common_chat_msg msg;
+    msg.role = "assistant";
+    const auto prefix = parser.parse(parser.get_rule("v15-prefix"), ctx, 0);
+    common_chat_peg_mapper(msg).from_ast(ctx.ast, prefix);
+
+    // Deltas cannot be retracted. Commit the entire batch only after the last
+    // call is complete, so retrying a truncated batch cannot repeat side effects.
+    if (is_partial || prefix.end == ctx.input.size()) {
+        return msg;
+    }
+    if (parse_tool_calls && prefix.success()) {
+        const auto calls = parser.parse(parser.get_rule("v15-calls"), ctx, prefix.end);
+        if (calls.success() && calls.end == ctx.input.size()) {
+            common_chat_peg_mapper(msg).from_ast(ctx.ast, calls);
+            if (!msg.tool_calls.empty() &&
+                std::all_of(msg.tool_calls.begin(), msg.tool_calls.end(), [](const common_chat_tool_call & call) {
+                    return json::accept(call.arguments);
+                })) {
+                return msg;
+            }
+            msg.tool_calls.clear();
+        }
+    }
+    // Keep the original syntax available to the caller for diagnosis or retry.
+    msg.content += ctx.input.substr(prefix.end);
+    return msg;
+}
+
 common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_parser,
                                       const std::string &               input,
                                       bool                              is_partial,
@@ -2842,6 +2985,9 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
     }
 
     common_peg_parse_context ctx(effective_input, flags);
+    if (params.format == COMMON_CHAT_FORMAT_PEG_NEMOCHONK && parser.has_rule("v15-prefix")) {
+        return parse_nemochonk_tools(parser, ctx, is_partial, params.parse_tool_calls);
+    }
     auto result = parser.parse(ctx);
 
     if (result.fail()) {

@@ -373,6 +373,9 @@ struct server_task_result_cmpl_final : server_task_result {
 
     std::vector<common_chat_msg_diff> oaicompat_msg_diffs; // to be populated by update()
     bool is_updated = false;
+    bool nemochonk = false;
+    bool had_thinking_block = false;
+    bool had_text_block = false;
 
     // for OpenAI Responses API
     std::string oai_resp_id;
@@ -387,6 +390,15 @@ struct server_task_result_cmpl_final : server_task_result {
 
     virtual void update(task_result_state & state) override {
         is_updated = true;
+        nemochonk = state.chat_parser_params.format == COMMON_CHAT_FORMAT_PEG_NEMOCHONK;
+        if (nemochonk) {
+            had_thinking_block = state.thinking_block_started;
+            had_text_block     = state.text_block_started;
+            if (stop == STOP_TYPE_LIMIT) {
+                // Even a syntactically complete call may be only part of the batch.
+                state.chat_parser_params.parse_tool_calls = false;
+            }
+        }
         oaicompat_msg = state.update_chat_msg(content, false, oaicompat_msg_diffs);
 
         oai_resp_id = state.oai_resp_id;

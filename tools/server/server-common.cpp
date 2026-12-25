@@ -915,6 +915,7 @@ json oaicompat_chat_params_parse(
 
     auto tools = json_value(body, "tools", json());
     auto has_tools = tools.is_array() && !tools.empty();
+    const bool nemochonk = opt.use_jinja && common_chat_templates_is_nemochonk(opt.tmpls.get(), has_tools);
     auto stream = json_value(body, "stream", false);
     auto tool_choice = json_value(body, "tool_choice", std::string("auto"));
 
@@ -940,20 +941,39 @@ json oaicompat_chat_params_parse(
         throw std::runtime_error("Cannot use both json_schema and grammar");
     }
 
-    // Handle "response_format" field
-    if (body.contains("response_format")) {
-        json response_format      = json_value(body, "response_format", json::object());
+    // Responses and Messages put the schema directly under the format object.
+    json response_format = json_value(body, "response_format", json::object());
+    if (nemochonk && !body.contains("response_format")) {
+        for (const auto & key : { "text", "output_config" }) {
+            if (body.contains(key) && body.at(key).contains("format")) {
+                response_format = body.at(key).at("format");
+                if (response_format.contains("schema") && response_format.value("type", "") == "json_schema") {
+                    response_format = { { "type", "json_schema" }, { "json_schema", response_format } };
+                }
+                break;
+            }
+        }
+    }
+    if (!response_format.empty()) {
         std::string response_type = json_value(response_format, "type", std::string());
         if (response_type == "json_object") {
-            if (response_format.contains("schema") || json_schema.empty()) {
+            if (nemochonk && !response_format.contains("schema") && json_schema.is_null()) {
+                json_schema = { { "anyOf", json::array({ { { "type", "object" } }, { { "type", "array" } } }) } };
+            } else if (response_format.contains("schema") || json_schema.empty()) {
                 json_schema = json_value(response_format, "schema", json::object());
             }
         } else if (response_type == "json_schema") {
             auto schema_wrapper = json_value(response_format, "json_schema", json::object());
+            if (nemochonk && (!schema_wrapper.contains("schema") || !schema_wrapper.at("schema").is_object())) {
+                throw std::invalid_argument("response_format.json_schema.schema must be an object");
+            }
             json_schema = json_value(schema_wrapper, "schema", json::object());
         } else if (!response_type.empty() && response_type != "text") {
             throw std::invalid_argument("response_format type must be one of \"text\" or \"json_object\", but got: " + response_type);
         }
+    }
+    if (nemochonk && !json_schema.is_null() && (!json_schema.is_object() || !grammar.empty())) {
+        throw std::invalid_argument("NemoChonk expects a JSON schema object without a custom grammar");
     }
 
     // get input files
@@ -1095,7 +1115,25 @@ json oaicompat_chat_params_parse(
         throw std::invalid_argument("invalid type for \"enable_thinking\" (expected boolean, got string)");
     }
 
-    if (body.contains("reasoning_effort") &&
+    if (nemochonk) {
+        // Explicit per-request template arguments override API fields and server defaults.
+        auto effort = json_value(body, "reasoning_effort", json());
+        for (const auto & key : { "reasoning", "output_config" }) {
+            if (effort.is_null() && body.contains(key)) {
+                effort = json_value(body.at(key), "effort", json());
+            }
+        }
+        if (!effort.is_null() && !chat_template_kwargs_object.contains("reasoning_effort")) {
+            inputs.chat_template_kwargs["reasoning_effort"] = effort.dump();
+        }
+        const auto it = inputs.chat_template_kwargs.find("reasoning_effort");
+        if (it != inputs.chat_template_kwargs.end()) {
+            const auto value = json::parse(it->second);
+            if (!value.is_null() && value != "low" && value != "high" && value != "max") {
+                throw std::invalid_argument("NemoChonk reasoning_effort must be low, high or max");
+            }
+        }
+    } else if (body.contains("reasoning_effort") &&
         common_chat_templates_source(opt.tmpls.get()).find("reasoning_effort == 'off'") != std::string::npos) {
         const auto effort = body.at("reasoning_effort").get<std::string>();
         inputs.enable_thinking = effort != "off" && effort != "none";
